@@ -17,6 +17,7 @@ using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
+using TMDbLib.Objects.General;
 
 namespace Emby.Plugin.DoubanPlugin.Providers
 {
@@ -50,49 +51,50 @@ namespace Emby.Plugin.DoubanPlugin.Providers
             if (metaSource != MetaSource.Tmdb && !string.IsNullOrEmpty(sid))
             {
                 var primary = await this._doubanApi.GetMovieAsync(sid, cancellationToken).ConfigureAwait(false);
-                if (primary == null || string.IsNullOrEmpty(primary.Img))
+                var res = new List<RemoteImageInfo>();
+                if (primary != null && !string.IsNullOrEmpty(primary.Img))
                 {
-                    return Enumerable.Empty<RemoteImageInfo>();
-                }
-                var res = new List<RemoteImageInfo> {
-                    new RemoteImageInfo
+                    res.Add(new RemoteImageInfo
                     {
                         ProviderName = this.Name,
                         Url = this.GetDoubanPoster(primary),
                         Type = ImageType.Primary,
                         Language = item.GetPreferredMetadataLanguage(),
-                    },
-                };
+                    });
+                }
 
-                var backdropImgs = await this.GetBackdrop(item, primary.PrimaryLanguageCode, cancellationToken).ConfigureAwait(false);
-                var logoImgs = await this.GetLogos(item, primary.PrimaryLanguageCode, cancellationToken).ConfigureAwait(false);
+                var backdropImgs = await this.GetBackdrop(item, primary?.PrimaryLanguageCode ?? string.Empty, cancellationToken).ConfigureAwait(false);
+                var logoImgs = await this.GetLogos(item, primary?.PrimaryLanguageCode ?? string.Empty, cancellationToken).ConfigureAwait(false);
                 res.AddRange(backdropImgs);
                 res.AddRange(logoImgs);
                 return res;
             }
 
             var tmdbId = item.GetProviderId(MetadataProviders.Tmdb);
-            if (metaSource == MetaSource.Tmdb && !string.IsNullOrEmpty(tmdbId))
+            if (metaSource == MetaSource.Tmdb && TryParsePositiveInt(tmdbId, out var tmdbIdValue))
             {
                 var language = item.GetPreferredMetadataLanguage();
                 
                 var movie = await this._tmdbApi
-                .GetSeriesAsync(tmdbId.ToInt(), language, language, cancellationToken)
-                .ConfigureAwait(false);
+                    .GetSeriesAsync(tmdbIdValue, language, language, cancellationToken)
+                    .ConfigureAwait(false);
 
                 // 设定language会导致图片被过滤，这里设为null，保持取全部语言图片
                 var images = await this._tmdbApi
-                .GetSeriesImagesAsync(tmdbId.ToInt(), null, null, cancellationToken)
-                .ConfigureAwait(false);
+                    .GetSeriesImagesAsync(tmdbIdValue, null, null, cancellationToken)
+                    .ConfigureAwait(false);
 
-                if (movie == null || images == null)
+                if (movie == null && images == null)
                 {
                     return Enumerable.Empty<RemoteImageInfo>();
                 }
 
                 var remoteImages = new List<RemoteImageInfo>();
 
-                remoteImages.AddRange(images.Posters.Where(x => x.FilePath == movie.PosterPath).Select(x => new RemoteImageInfo {
+                remoteImages.AddRange((images?.Posters ?? new List<ImageData>())
+                    .Where(x => !string.IsNullOrEmpty(x.FilePath))
+                    .Select(x => new RemoteImageInfo
+                    {
                         ProviderName = this.Name,
                         Url = this._tmdbApi.GetPosterUrl(x.FilePath),
                         Type = ImageType.Primary,
@@ -100,11 +102,16 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                         VoteCount = x.VoteCount,
                         Width = x.Width,
                         Height = x.Height,
-                        Language = language,
+                        Language = this.AdjustImageLanguage(x.Iso_639_1, language),
                         RatingType = RatingType.Score,
                     }));
 
-                remoteImages.AddRange(images.Backdrops.Where(x => x.FilePath == movie.BackdropPath).Select(x => new RemoteImageInfo {
+                if (config.EnableTmdbBackdrop)
+                {
+                    remoteImages.AddRange((images?.Backdrops ?? new List<ImageData>())
+                        .Where(x => !string.IsNullOrEmpty(x.FilePath))
+                        .Select(x => new RemoteImageInfo
+                        {
                         ProviderName = this.Name,
                         Url = this._tmdbApi.GetBackdropUrl(x.FilePath),
                         Type = ImageType.Backdrop,
@@ -112,11 +119,17 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                         VoteCount = x.VoteCount,
                         Width = x.Width,
                         Height = x.Height,
-                        Language = language,
+                        Language = this.AdjustImageLanguage(x.Iso_639_1, language),
                         RatingType = RatingType.Score,
                     }));
+                }
 
-                remoteImages.AddRange(images.Logos.Select(x => new RemoteImageInfo {
+                if (config.EnableTmdbLogo && images?.Logos != null)
+                {
+                    remoteImages.AddRange(images.Logos
+                        .Where(x => !string.IsNullOrEmpty(x.FilePath))
+                        .Select(x => new RemoteImageInfo
+                        {
                         ProviderName = this.Name,
                         Url = this._tmdbApi.GetLogoUrl(x.FilePath),
                         Type = ImageType.Logo,
@@ -127,6 +140,7 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                         Language = this.AdjustImageLanguage(x.Iso_639_1, language),
                         RatingType = RatingType.Score,
                     }));
+                }
 
                 // TODO：jellyfin 内部判断取哪个图片时，还会默认使用 OrderByLanguageDescending 排序一次，这里排序没用
                 return remoteImages.OrderByLanguageDescending(language);
@@ -217,9 +231,11 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                 .GetSeriesImagesAsync(tmdbId.ToInt(), null, null, cancellationToken)
                 .ConfigureAwait(false);
 
-                if (images != null)
+                if (images?.Logos != null)
                 {
-                    list.AddRange(images.Logos.Select(x => new RemoteImageInfo {
+                    list.AddRange(images.Logos
+                        .Where(x => !string.IsNullOrEmpty(x.FilePath))
+                        .Select(x => new RemoteImageInfo {
                         ProviderName = this.Name,
                         Url = this._tmdbApi.GetLogoUrl(x.FilePath),
                         Type = ImageType.Logo,

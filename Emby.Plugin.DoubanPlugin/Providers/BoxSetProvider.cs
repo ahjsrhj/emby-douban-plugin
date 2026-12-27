@@ -44,10 +44,10 @@ namespace Emby.Plugin.DoubanPlugin.Providers
             }
 
             var language = boxSet.GetPreferredMetadataLanguage();
-            var tmdbId = Convert.ToInt32(boxSet.GetProviderId(MetadataProviders.Tmdb), CultureInfo.InvariantCulture);
+            var hasTmdbId = TryParsePositiveInt(boxSet.GetProviderId(MetadataProviders.Tmdb), out var tmdbId);
             this.Log($"GetBoxSetMetadata of [name]: {boxSet.Name} [tmdbId]: {tmdbId} EnableTmdb: {config.EnableTmdb}");
 
-            if (tmdbId <= 0)
+            if (!hasTmdbId)
             {
                 var searchResults = await _tmdbApi.SearchCollectionAsync(boxSet.Name, language, cancellationToken).ConfigureAwait(false);
                 if (searchResults != null && searchResults.Count > 0)

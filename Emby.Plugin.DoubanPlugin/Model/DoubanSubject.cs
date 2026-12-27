@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Data;
+using System.Globalization;
 using System.Linq;
 using System.Text.Json.Serialization;
 
@@ -42,17 +43,20 @@ namespace Emby.Plugin.DoubanPlugin.Model
         {
             get
             {
-                if (Screen == null) return null;
-
-                var items = Screen.Split("/");
-                if (items.Length >= 0)
+                if (string.IsNullOrWhiteSpace(Screen))
                 {
-                    var item = items[0].Split("(")[0];
-                    DateTime result;
-                    DateTime.TryParseExact(item, "yyyy-MM-dd", null, System.Globalization.DateTimeStyles.None, out result);
-                    return result;
+                    return null;
                 }
-                return null;
+
+                var item = Screen.Split('/')[0].Split('(')[0].Trim();
+                return DateTime.TryParseExact(
+                    item,
+                    "yyyy-MM-dd",
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.None,
+                    out var result)
+                    ? result
+                    : null;
             }
         }
         // "duration": "152分钟 / 159分钟(加长版)",
@@ -89,7 +93,7 @@ namespace Emby.Plugin.DoubanPlugin.Model
         {
             get
             {
-                return this.Img.Replace("s_ratio_poster", "m");
+                return (this.Img ?? string.Empty).Replace("s_ratio_poster", "m");
             }
         }
 
@@ -98,7 +102,7 @@ namespace Emby.Plugin.DoubanPlugin.Model
         {
             get
             {
-                return this.Img.Replace("s_ratio_poster", "l");
+                return (this.Img ?? string.Empty).Replace("s_ratio_poster", "l");
             }
         }
 
@@ -107,7 +111,7 @@ namespace Emby.Plugin.DoubanPlugin.Model
         {
             get
             {
-                return this.Genre.Split("/").Select(x => x.Trim()).Where(x => !string.IsNullOrEmpty(x)).ToArray();
+                return (this.Genre ?? string.Empty).Split("/").Select(x => x.Trim()).Where(x => !string.IsNullOrEmpty(x)).ToArray();
             }
         }
 
@@ -126,7 +130,7 @@ namespace Emby.Plugin.DoubanPlugin.Model
                     { "泰语", "th" },
                     { "泰米尔语", "ta" },
                 };
-                var primaryLanguage = this.Language.Split("/").Select(x => x.Trim()).Where(x => !string.IsNullOrEmpty(x)).FirstOrDefault();
+                var primaryLanguage = (this.Language ?? string.Empty).Split("/").Select(x => x.Trim()).Where(x => !string.IsNullOrEmpty(x)).FirstOrDefault();
                 if (!string.IsNullOrEmpty(primaryLanguage))
                 {
                     if (languageCodeMap.TryGetValue(primaryLanguage, out var lang))
@@ -165,10 +169,10 @@ namespace Emby.Plugin.DoubanPlugin.Model
             {
                 if (string.IsNullOrEmpty(this._roleType))
                 {
-                    return this.Role.Contains("导演", StringComparison.Ordinal) ? DoubanRole.Director : DoubanRole.Actor;
+                    return (this.Role ?? string.Empty).Contains("导演", StringComparison.Ordinal) ? DoubanRole.Director : DoubanRole.Actor;
                 }
 
-                return this._roleType.Contains("导演", StringComparison.Ordinal) ? DoubanRole.Director : DoubanRole.Actor;
+                return (this._roleType ?? string.Empty).Contains("导演", StringComparison.Ordinal) ? DoubanRole.Director : DoubanRole.Actor;
             }
             set
             {
@@ -195,7 +199,7 @@ namespace Emby.Plugin.DoubanPlugin.Model
         {
             get
             {
-                return this.Img.Replace("/raw/", "/m/").Replace("/s_ratio_poster/", "/m/");
+                return (this.Img ?? string.Empty).Replace("/raw/", "/m/").Replace("/s_ratio_poster/", "/m/");
             }
         }
 

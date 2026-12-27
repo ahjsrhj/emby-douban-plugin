@@ -2,6 +2,7 @@
 
 > **本仓库 fork 自 [cxfksword/jellyfin-plugin-metashark](https://github.com/cxfksword/jellyfin-plugin-metashark)**，
 > 在其基础上完成 **Emby 4.9 / 4.10 适配**，并新增扫码登录、配置迁移与配置页改版。
+> 当前发布仓库：[ahjsrhj/emby-douban-plugin](https://github.com/ahjsrhj/emby-douban-plugin)。
 >
 > 原作者与版权：cxfksword ｜ 本仓库改造作者：sqb_whu ｜ 许可：GPL-3.0（见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)）
 
@@ -19,7 +20,7 @@
 - **动漫命名兼容**：基于 AnitomySharp 与 Emby 命名库解析文件名
 - **图片代理**：带 Referer 代理豆瓣图床，规避防盗链
 - **自动合集**：按 TMDB 系列信息自动在媒体库中创建合集
-- **风控保护**：三级限流 + 抖音同款风控挑战页自动求解，降低被封 IP 概率
+- **风控保护**：三级限流 + 豆瓣验证页自动求解，降低被封 IP 概率
 
 ## 相对上游的改动
 
@@ -45,7 +46,7 @@
 
 > **Emby 4.10 没有「添加第三方插件仓库」的功能**（那是 Jellyfin 的仓库机制），本插件需要手动安装。
 
-1. 从 [Releases](https://gitee.com/sqb_whu/emby-douban-plugin/releases) 下载 `emby-douban-plugin_1.0.0.zip`（压缩包内只有 `Emby.Plugin.DoubanPlugin.dll`）；
+1. 从 [Releases](https://github.com/ahjsrhj/emby-douban-plugin/releases) 下载 `emby-douban-plugin_1.0.1.zip`（压缩包内只有 `Emby.Plugin.DoubanPlugin.dll`，也可直接下载同名 DLL）；
 2. 把 `Emby.Plugin.DoubanPlugin.dll` 复制到 Emby 的插件目录 `<Emby 数据目录>/plugins/`
    （Windows 默认 `%ProgramData%\Emby Server\plugins\`）；
 3. 重启 Emby；
@@ -53,7 +54,7 @@
 5. `控制台 -> 媒体库` → 媒体库设置 → **元数据下载器**，勾选 **豆瓣元数据插件** 并置顶。
 
 > 仓库根目录的 `manifest.json` 是 Jellyfin 仓库格式的插件元信息（名称、版本、下载地址、校验和），
-> Emby 不会读取它，仅供第三方工具或自行部署仓库时使用。
+> Emby 不会读取它，仅供第三方工具或自行部署仓库时使用；每次 Release 会同时上传按实际产物生成的 `manifest.json`。
 
 > 安装包内只有 `Emby.Plugin.DoubanPlugin.dll`（依赖已通过 ILRepack 合并进 dll），无需拷贝宿主程序集。
 
@@ -62,7 +63,8 @@
 - **登录豆瓣**：插件配置页 → 「豆瓣」页签 → 「用豆瓣 App 扫码登录」→ 手机豆瓣 App 扫码确认。
 - **换设备**：「配置备份」页签 → 导出配置 → 在新设备导入。
 - **抓不到图**：在「豆瓣」页签填写「豆瓣图片代理地址」为 Emby 对外可访问的地址（反代 / 容器 / 远程访问时必填）。
-- **要单集剧照与合集**：在「TMDB」页签打开总开关并填写 API Key。
+- **要单集剧照与合集**：在「TMDB」页签打开总开关并填写自己的 TMDB API Key。未填写时会安全禁用 TMDB 补全，不影响豆瓣刮削。
+- **OMDb 修正旧 IMDb ID**：可选填写 OMDb API Key；留空时跳过 OMDb 探测。
 
 > 升级插件后若配置页按钮无响应，按 `Ctrl+F5` 强制刷新——Emby 前端会缓存插件的页面与脚本。
 
@@ -70,9 +72,9 @@
 
 | 项 | 要求 |
 | --- | --- |
-| Emby | 4.9 / 4.10（targetAbi 4.10.0.0） |
+| Emby | 4.9 / 4.10（编译依赖 4.9.1.90，manifest targetAbi 4.9.0.0） |
 | 运行时 | Emby 自带（4.10 为 .NET 8，4.9 为 .NET 6） |
-| 构建 | .NET SDK 6.0+ |
+| 构建 | .NET SDK 10.0+（目标框架仍为 net6.0） |
 
 ## 构建
 
@@ -81,6 +83,7 @@
 ```
 
 产物在 `artifacts/emby-douban-plugin_<版本>.zip`，压缩包内只有 `Emby.Plugin.DoubanPlugin.dll`。
+`build.ps1` 可在 Windows / Linux / macOS 的 PowerShell 中运行。
 
 ## 目录结构
 

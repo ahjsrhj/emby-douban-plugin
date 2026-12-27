@@ -1,4 +1,5 @@
 using System;
+using System.Threading.Tasks;
 using Emby.Plugin.DoubanPlugin.Api;
 using Microsoft.Extensions.Logging;
 
@@ -24,6 +25,7 @@ namespace Emby.Plugin.DoubanPlugin.Api
 
         private static DoubanApi? _douban;
         private static TmdbApi? _tmdb;
+        private static string _tmdbSignature = string.Empty;
         private static OmdbApi? _omdb;
         private static ImdbApi? _imdb;
 
@@ -49,7 +51,19 @@ namespace Emby.Plugin.DoubanPlugin.Api
         {
             lock (Lock)
             {
-                return _tmdb ??= new TmdbApi(loggerFactory);
+                var signature = Plugin.Instance?.Configuration?.GetTmdbConnectionSignature() ?? string.Empty;
+                if (_tmdb == null || !string.Equals(_tmdbSignature, signature, StringComparison.Ordinal))
+                {
+                    var previous = _tmdb;
+                    _tmdb = new TmdbApi(loggerFactory);
+                    _tmdbSignature = signature;
+                    if (previous != null)
+                    {
+                        _ = DisposeAfterGracePeriodAsync(previous);
+                    }
+                }
+
+                return _tmdb;
             }
         }
 
@@ -77,6 +91,12 @@ namespace Emby.Plugin.DoubanPlugin.Api
             {
                 return _imdb ??= new ImdbApi(loggerFactory);
             }
+        }
+
+        private static async Task DisposeAfterGracePeriodAsync(IDisposable disposable)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+            disposable.Dispose();
         }
     }
 }

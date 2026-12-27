@@ -91,6 +91,26 @@ namespace Emby.Plugin.DoubanPlugin.Providers
             var sid = info.GetProviderId(DoubanProviderId);
             var tmdbId = info.GetProviderId(MetadataProviders.Tmdb);
             var metaSource = info.GetMetaSource(Plugin.ProviderId);
+
+            // 文件名中显式指定的 ID 优先级最高，必须先于自动匹配和已有来源判断
+            var attrDoubanId = this.GetDoubanIdByFileNameAttribute(fileName);
+            var attrTmdbId = this.GetTmdbIdByFileNameAttribute(fileName);
+            if (!string.IsNullOrWhiteSpace(attrDoubanId))
+            {
+                sid = attrDoubanId;
+                metaSource = MetaSource.Douban;
+            }
+            else if (!string.IsNullOrWhiteSpace(attrTmdbId))
+            {
+                tmdbId = attrTmdbId;
+                metaSource = MetaSource.Tmdb;
+            }
+
+            if (!string.IsNullOrWhiteSpace(attrTmdbId))
+            {
+                tmdbId = attrTmdbId;
+            }
+
             // 注意：会存在元数据有tmdbId，但metaSource没值的情况（之前由TMDB插件刮削导致）
             var hasTmdbMeta = metaSource == MetaSource.Tmdb && !string.IsNullOrEmpty(tmdbId);
             var hasDoubanMeta = metaSource != MetaSource.Tmdb && !string.IsNullOrEmpty(sid);
@@ -111,13 +131,6 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                     tmdbId = await this.GuestByTmdbAsync(info, cancellationToken).ConfigureAwait(false);
                     metaSource = MetaSource.Tmdb;
                 }
-            }
-
-            // 文件名中用户显式指定的[doubanid-xxx]优先级最高，应覆盖已有的豆瓣id
-            var attrDoubanId = this.GetDoubanIdByFileNameAttribute(fileName);
-            if (!string.IsNullOrWhiteSpace(attrDoubanId))
-            {
-                sid = attrDoubanId;
             }
 
             if (metaSource != MetaSource.Tmdb && !string.IsNullOrEmpty(sid))
@@ -149,13 +162,8 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                     movie.SetProviderId(MetadataProviders.Imdb, newImdbId);
                 }
 
-                // 文件名中用户显式指定的[tmdbid-xxx]优先级最高，其次使用已有的tmdbId，都不应被imdb反查或搜索匹配的结果覆盖
-                var attrTmdbId = this.GetTmdbIdByFileNameAttribute(fileName);
-                if (!string.IsNullOrEmpty(attrTmdbId))
-                {
-                    tmdbId = attrTmdbId;
-                }
-                else if (string.IsNullOrEmpty(tmdbId) && !string.IsNullOrEmpty(subject.Imdb))
+                // 显式指定和已有 tmdbId 不应被 imdb 反查或搜索匹配结果覆盖
+                if (string.IsNullOrEmpty(tmdbId) && !string.IsNullOrEmpty(subject.Imdb))
                 {
                     // 通过imdb获取TMDB id
                     tmdbId = await this.GetTmdbIdByImdbAsync(subject.Imdb, info.MetadataLanguage, info, cancellationToken).ConfigureAwait(false);
@@ -223,8 +231,13 @@ namespace Emby.Plugin.DoubanPlugin.Providers
         {
             this.Log($"GetMovieMetadata of tmdb [id]: \"{tmdbId}\"");
             var result = new MetadataResult<Movie>();
+            if (!TryParsePositiveInt(tmdbId, out var tmdbIdValue))
+            {
+                return result;
+            }
+
             var movieResult = await _tmdbApi
-                            .GetMovieAsync(Convert.ToInt32(tmdbId, CultureInfo.InvariantCulture), info.MetadataLanguage, info.MetadataLanguage, cancellationToken)
+                            .GetMovieAsync(tmdbIdValue, info.MetadataLanguage, info.MetadataLanguage, cancellationToken)
                             .ConfigureAwait(false);
 
             if (movieResult == null)
@@ -238,7 +251,7 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                 OriginalTitle = movieResult.OriginalTitle,
                 Overview = movieResult.Overview?.Replace("\n\n", "\n", StringComparison.InvariantCulture),
                 Tagline = movieResult.Tagline,
-                ProductionLocations = movieResult.ProductionCountries.Select(pc => pc.Name).ToArray()
+                ProductionLocations = movieResult.ProductionCountries?.Select(pc => pc.Name).ToArray() ?? Array.Empty<string>()
             };
             result = new MetadataResult<Movie>
             {
@@ -248,13 +261,13 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                 Item = movie
             };
 
-            movie.SetProviderId(MetadataProviders.Tmdb, tmdbId);
+            movie.SetProviderId(MetadataProviders.Tmdb, tmdbIdValue.ToString(CultureInfo.InvariantCulture));
             if (!string.IsNullOrEmpty(movieResult.ImdbId))
             {
                 movie.SetProviderId(MetadataProviders.Imdb, movieResult.ImdbId);
             }
             // 这里 Plugin.ProviderId 的值做这么复杂，是为了保持唯一
-            movie.SetProviderId(Plugin.ProviderId, $"{MetaSource.Tmdb}_{tmdbId}");
+            movie.SetProviderId(Plugin.ProviderId, $"{MetaSource.Tmdb}_{tmdbIdValue.ToString(CultureInfo.InvariantCulture)}");
 
             // 获取电影系列信息
             if (movieResult.BelongsToCollection != null)
@@ -272,9 +285,7 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                 movie.SetStudios(movieResult.ProductionCompanies.Select(c => c.Name));
             }
 
-            var genres = movieResult.Genres;
-
-            foreach (var genre in genres.Select(g => g.Name))
+            foreach (var genre in movieResult.Genres?.Select(g => g.Name) ?? Enumerable.Empty<string>())
             {
                 movie.AddGenre(genre);
             }
@@ -318,6 +329,11 @@ namespace Emby.Plugin.DoubanPlugin.Providers
             {
                 foreach (var actor in item.Credits.Cast.OrderBy(a => a.Order).Take(Configuration.PluginConfiguration.MAX_CAST_MEMBERS))
                 {
+                    if (string.IsNullOrWhiteSpace(actor.Name))
+                    {
+                        continue;
+                    }
+
                     var personInfo = new PersonInfo
                     {
                         Name = actor.Name.Trim(),
@@ -351,6 +367,11 @@ namespace Emby.Plugin.DoubanPlugin.Providers
 
                 foreach (var person in item.Credits.Crew)
                 {
+                    if (string.IsNullOrWhiteSpace(person.Name))
+                    {
+                        continue;
+                    }
+
                     // Normalize this
                     var type = MapCrewToPersonType(person);
 
@@ -364,12 +385,12 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                     {
                         Name = person.Name.Trim(),
                         Role = person.Job,
-                        Type = type == PersonType.Director ? PersonType.Director : (type == PersonType.Producer ? PersonType.Producer : PersonType.Actor),
+                        Type = type,
                     };
 
                     if (!string.IsNullOrWhiteSpace(person.ProfilePath))
                     {
-                        personInfo.ImageUrl = this._tmdbApi.GetPosterUrl(person.ProfilePath);
+                        personInfo.ImageUrl = this._tmdbApi.GetProfileUrl(person.ProfilePath);
                     }
 
                     if (person.Id > 0)
@@ -385,9 +406,13 @@ namespace Emby.Plugin.DoubanPlugin.Providers
 
         private async Task<SearchCollection?> GetTmdbCollection(MovieInfo info, string tmdbId, CancellationToken cancellationToken)
         {
+            if (!TryParsePositiveInt(tmdbId, out var tmdbIdValue))
+            {
+                return null;
+            }
 
             var movieResult = await _tmdbApi
-                            .GetMovieAsync(Convert.ToInt32(tmdbId, CultureInfo.InvariantCulture), info.MetadataLanguage, info.MetadataLanguage, cancellationToken)
+                            .GetMovieAsync(tmdbIdValue, info.MetadataLanguage, info.MetadataLanguage, cancellationToken)
                             .ConfigureAwait(false);
             if (movieResult != null)
             {
@@ -399,9 +424,13 @@ namespace Emby.Plugin.DoubanPlugin.Providers
 
         private async Task<String?> GetTmdbOfficialRating(ItemLookupInfo info, string tmdbId, CancellationToken cancellationToken)
         {
+            if (!TryParsePositiveInt(tmdbId, out var tmdbIdValue))
+            {
+                return null;
+            }
 
             var movieResult = await _tmdbApi
-                            .GetMovieAsync(Convert.ToInt32(tmdbId, CultureInfo.InvariantCulture), info.MetadataLanguage, info.MetadataLanguage, cancellationToken)
+                            .GetMovieAsync(tmdbIdValue, info.MetadataLanguage, info.MetadataLanguage, cancellationToken)
                             .ConfigureAwait(false);
 
             return GetTmdbOfficialRatingByData(movieResult, info.MetadataCountryCode);

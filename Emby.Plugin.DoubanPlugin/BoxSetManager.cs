@@ -33,23 +33,29 @@ namespace Emby.Plugin.DoubanPlugin
     public class BoxSetManager : IServerEntryPoint
     {
         private const string TmdbCollectionProviderId = "TmdbCollection";
+        private const int TimerDelayMilliseconds = 60000;
 
         private readonly ILibraryManager _libraryManager;
         private readonly ICollectionManager _collectionManager;
-        private readonly TmdbApi _tmdbApi;
+        private readonly ILoggerFactory _loggerFactory;
+        private TmdbApi TmdbApi => DoubanPluginApiProvider.GetTmdb(_loggerFactory);
         private readonly Timer _timer;
-        private readonly HashSet<string> _queuedTmdbCollection;
+        private readonly HashSet<string> _queuedTmdbCollection = new HashSet<string>(StringComparer.Ordinal);
+        private readonly object _queueLock = new object();
+        private readonly SemaphoreSlim _operationGate = new SemaphoreSlim(1, 1);
+        private readonly CancellationTokenSource _disposeCts = new CancellationTokenSource();
         private readonly ILogger<BoxSetManager> _logger;
+        private int _processing;
+        private bool _disposed;
 
         public BoxSetManager(ILogManager logManager, ILibraryManager libraryManager, ICollectionManager collectionManager)
         {
             var loggerFactory = new EmbyLoggerFactory(logManager);
             _libraryManager = libraryManager;
             _collectionManager = collectionManager;
-            _tmdbApi = DoubanPluginApiProvider.GetTmdb(loggerFactory);
+            _loggerFactory = loggerFactory;
             _logger = loggerFactory.CreateLogger<BoxSetManager>();
             _timer = new Timer(_ => OnTimerElapsed(), null, Timeout.Infinite, Timeout.Infinite);
-            _queuedTmdbCollection = new HashSet<string>();
         }
 
         /// <inheritdoc />
@@ -61,20 +67,56 @@ namespace Emby.Plugin.DoubanPlugin
         /// <inheritdoc />
         public void Dispose()
         {
+            lock (_queueLock)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                _queuedTmdbCollection.Clear();
+                try
+                {
+                    _timer.Change(Timeout.Infinite, Timeout.Infinite);
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+
             _libraryManager.ItemUpdated -= OnLibraryManagerItemUpdated;
+            _disposeCts.Cancel();
             _timer.Dispose();
             GC.SuppressFinalize(this);
         }
 
-        public async Task ScanLibrary(IProgress<double> progress)
+        public async Task ScanLibrary(IProgress<double> progress, CancellationToken cancellationToken = default)
         {
-            if (!(Plugin.Instance?.Configuration.EnableTmdbCollection ?? false))
+            var config = Plugin.Instance?.Configuration;
+            if (config == null || !config.EnableTmdbCollection || !config.EnableTmdb)
             {
                 _logger.LogInformation("插件配置中未打开自动创建合集功能");
                 progress?.Report(100);
                 return;
             }
 
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _disposeCts.Token);
+            var token = linkedCts.Token;
+            await _operationGate.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                await ScanLibraryCoreAsync(progress, token).ConfigureAwait(false);
+            }
+            finally
+            {
+                _operationGate.Release();
+            }
+        }
+
+        private async Task ScanLibraryCoreAsync(IProgress<double> progress, CancellationToken cancellationToken)
+        {
             var boxSets = GetAllBoxSetsFromLibrary();
             var movieCollections = GetMoviesFromLibrary();
 
@@ -82,24 +124,25 @@ namespace Emby.Plugin.DoubanPlugin
             int index = 0;
             foreach (var (collectionId, collectionMovies) in movieCollections)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 progress?.Report(100.0 * index / movieCollections.Count);
 
-                var collectionName = await ResolveCollectionNameAsync(collectionId).ConfigureAwait(false);
+                var collectionName = await ResolveCollectionNameAsync(collectionId, cancellationToken).ConfigureAwait(false);
                 if (string.IsNullOrEmpty(collectionName))
                 {
                     index++;
                     continue;
                 }
 
-                var boxSet = boxSets.FirstOrDefault(b => b?.Name == collectionName);
-                await AddMoviesToCollection(collectionMovies, collectionName, boxSet).ConfigureAwait(false);
+                var boxSet = FindBoxSet(boxSets, collectionId, collectionName);
+                await AddMoviesToCollection(collectionId, collectionMovies, collectionName, boxSet, cancellationToken).ConfigureAwait(false);
                 index++;
             }
 
             progress?.Report(100);
         }
 
-        private async Task<string?> ResolveCollectionNameAsync(string collectionId)
+        private async Task<string?> ResolveCollectionNameAsync(string collectionId, CancellationToken cancellationToken)
         {
             if (!int.TryParse(collectionId, NumberStyles.Integer, CultureInfo.InvariantCulture, out var tmdbCollectionId)
                 || tmdbCollectionId <= 0)
@@ -109,18 +152,24 @@ namespace Emby.Plugin.DoubanPlugin
 
             try
             {
-                var collection = await _tmdbApi.GetCollectionAsync(tmdbCollectionId, null, null, CancellationToken.None).ConfigureAwait(false);
+                var collection = await TmdbApi.GetCollectionAsync(tmdbCollectionId, null, null, cancellationToken).ConfigureAwait(false);
                 return collection?.Name;
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "获取 tmdb 合集信息失败：[CollectionId]", collectionId);
+                _logger.LogError(ex, "获取 tmdb 合集信息失败，CollectionId: {CollectionId}", collectionId);
                 return null;
             }
         }
 
-        private async Task AddMoviesToCollection(IList<Movie> movies, string collectionName, BoxSet? boxSet)
+        private async Task AddMoviesToCollection(
+            string collectionId,
+            IList<Movie> movies,
+            string collectionName,
+            BoxSet? boxSet,
+            CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (movies.Count < 2)
             {
                 // 只有一个影片时不自动创建合集
@@ -134,24 +183,76 @@ namespace Emby.Plugin.DoubanPlugin
                 boxSet = await _collectionManager.CreateCollection(new CollectionCreationOptions
                 {
                     Name = collectionName,
+                    ProviderIds = new ProviderIdDictionary
+                    {
+                        { MetadataProviders.TmdbCollection.ToString(), collectionId },
+                        { MetadataProviders.Tmdb.ToString(), collectionId },
+                    },
                 }).ConfigureAwait(false);
 
+                if (boxSet == null)
+                {
+                    _logger.LogWarning("创建合集失败，CollectionId: {CollectionId}", collectionId);
+                    return;
+                }
+
+                EnsureCollectionProviderIds(boxSet, collectionId);
+                cancellationToken.ThrowIfCancellationRequested();
                 await _collectionManager.AddToCollection(boxSet.InternalId, movieIds).ConfigureAwait(false);
 
                 // 等获取 boxset 元数据后再更新一次合集，用于修正刷新元数据后丢失关联电影的 BUG
-                _queuedTmdbCollection.Add(GetCollectionIdOf(boxSet));
-                _timer.Change(60000, Timeout.Infinite);
+                EnqueueCollection(collectionId);
             }
             else
             {
                 _logger.LogInformation("更新合集 [{CollectionName}]，添加电影：{MoviesNames}", collectionName, string.Join(", ", movies.Select(m => m.Name)));
+                EnsureCollectionProviderIds(boxSet, collectionId);
+                cancellationToken.ThrowIfCancellationRequested();
                 await _collectionManager.AddToCollection(boxSet.InternalId, movieIds).ConfigureAwait(false);
             }
         }
 
-        private static string GetCollectionIdOf(BoxSet boxSet)
+        private void EnsureCollectionProviderIds(BoxSet boxSet, string collectionId)
         {
-            return boxSet.GetProviderId(MetadataProviders.TmdbCollection) ?? string.Empty;
+            var needsUpdate = !string.Equals(boxSet.GetProviderId(MetadataProviders.TmdbCollection), collectionId, StringComparison.Ordinal)
+                || !string.Equals(boxSet.GetProviderId(MetadataProviders.Tmdb), collectionId, StringComparison.Ordinal);
+            if (!needsUpdate)
+            {
+                return;
+            }
+
+            boxSet.SetProviderId(MetadataProviders.TmdbCollection, collectionId);
+            boxSet.SetProviderId(MetadataProviders.Tmdb, collectionId);
+            try
+            {
+                _libraryManager.UpdateItem(boxSet, boxSet.Parent, ItemUpdateType.MetadataEdit);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "更新合集 ProviderId 失败，CollectionId: {CollectionId}", collectionId);
+            }
+        }
+
+        private static bool MatchesCollection(BoxSet boxSet, string collectionId)
+        {
+            return string.Equals(boxSet.GetProviderId(MetadataProviders.TmdbCollection), collectionId, StringComparison.Ordinal)
+                || string.Equals(boxSet.GetProviderId(MetadataProviders.Tmdb), collectionId, StringComparison.Ordinal);
+        }
+
+        private static BoxSet? FindBoxSet(IReadOnlyCollection<BoxSet> boxSets, string collectionId, string collectionName)
+        {
+            var providerMatch = boxSets.FirstOrDefault(b => MatchesCollection(b, collectionId));
+            if (providerMatch != null)
+            {
+                return providerMatch;
+            }
+
+            // 兼容旧版仅按名称关联的合集；仅在没有 ProviderId 且同名唯一时采用，避免同名误合并
+            var legacyMatches = boxSets.Where(b =>
+                string.Equals(b.Name, collectionName, StringComparison.Ordinal)
+                && string.IsNullOrEmpty(b.GetProviderId(MetadataProviders.TmdbCollection))
+                && string.IsNullOrEmpty(b.GetProviderId(MetadataProviders.Tmdb))).ToList();
+            return legacyMatches.Count == 1 ? legacyMatches[0] : null;
         }
 
         private IReadOnlyCollection<BoxSet> GetAllBoxSetsFromLibrary()
@@ -174,8 +275,13 @@ namespace Emby.Plugin.DoubanPlugin
             foreach (var library in GetCollectionFolders())
             {
                 // 判断当前媒体库是否是电影，并开启了豆瓣元数据插件
-                var typeOptions = _libraryManager.GetLibraryOptions(library).TypeOptions;
-                if (typeOptions.FirstOrDefault(x => x.Type == "Movie" && x.MetadataFetchers.Contains(Plugin.PluginName)) == null)
+                var typeOptions = _libraryManager.GetLibraryOptions(library)?.TypeOptions;
+                if (typeOptions == null)
+                {
+                    continue;
+                }
+
+                if (typeOptions.FirstOrDefault(x => x.Type == "Movie" && (x.MetadataFetchers?.Contains(Plugin.PluginName) ?? false)) == null)
                 {
                     continue;
                 }
@@ -238,7 +344,8 @@ namespace Emby.Plugin.DoubanPlugin
 
         private void OnLibraryManagerItemUpdated(object sender, ItemChangeEventArgs e)
         {
-            if (!(Plugin.Instance?.Configuration.EnableTmdbCollection ?? false))
+            var config = Plugin.Instance?.Configuration;
+            if (config == null || !config.EnableTmdbCollection || !config.EnableTmdb)
             {
                 return;
             }
@@ -256,57 +363,151 @@ namespace Emby.Plugin.DoubanPlugin
             }
 
             // 判断 item 所在的媒体库是否是电影，并开启了豆瓣元数据插件
-            var typeOptions = _libraryManager.GetLibraryOptions(movie).TypeOptions;
-            if (typeOptions.FirstOrDefault(x => x.Type == "Movie" && x.MetadataFetchers.Contains(Plugin.PluginName)) == null)
+            var typeOptions = _libraryManager.GetLibraryOptions(movie)?.TypeOptions;
+            if (typeOptions == null)
             {
                 return;
             }
 
-            _queuedTmdbCollection.Add(collectionId);
+            if (typeOptions.FirstOrDefault(x => x.Type == "Movie" && (x.MetadataFetchers?.Contains(Plugin.PluginName) ?? false)) == null)
+            {
+                return;
+            }
 
-            // 延迟 60 秒再处理，避免媒体库大更新期间频繁触发
-            _timer.Change(60000, Timeout.Infinite);
+            EnqueueCollection(collectionId);
         }
 
         private void OnTimerElapsed()
         {
-            // 先停止定时器，直到下次更新
-            _timer.Change(Timeout.Infinite, Timeout.Infinite);
+            _ = ProcessQueuedCollectionsAsync();
+        }
 
-            var tmdbCollectionIds = _queuedTmdbCollection.ToArray();
-            _queuedTmdbCollection.Clear();
+        private void EnqueueCollection(string collectionId)
+        {
+            if (string.IsNullOrWhiteSpace(collectionId))
+            {
+                return;
+            }
 
-            // 定时器回调运行在线程池线程上，任何未捕获异常都会成为未处理异常并直接导致 Emby 进程退出，
-            // 因此这里必须兜底捕获所有异常，仅记录日志而不向上抛出。
+            lock (_queueLock)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _queuedTmdbCollection.Add(collectionId);
+                if (Volatile.Read(ref _processing) == 0)
+                {
+                    ScheduleTimerLocked(TimerDelayMilliseconds);
+                }
+            }
+        }
+
+        private void ScheduleTimerLocked(int delayMilliseconds)
+        {
             try
             {
-                var boxSets = GetAllBoxSetsFromLibrary();
-                var movies = GetMoviesFromLibrary();
-                foreach (var collectionId in tmdbCollectionIds)
+                _timer.Change(delayMilliseconds, Timeout.Infinite);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        private async Task ProcessQueuedCollectionsAsync()
+        {
+            if (Interlocked.Exchange(ref _processing, 1) != 0)
+            {
+                lock (_queueLock)
                 {
-                    try
+                    if (!_disposed && _queuedTmdbCollection.Count > 0)
                     {
-                        if (movies.TryGetValue(collectionId, out var collectionMovies))
+                        ScheduleTimerLocked(TimerDelayMilliseconds);
+                    }
+                }
+
+                return;
+            }
+
+            try
+            {
+                string[] tmdbCollectionIds;
+                lock (_queueLock)
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    ScheduleTimerLocked(Timeout.Infinite);
+                    tmdbCollectionIds = _queuedTmdbCollection.ToArray();
+                    _queuedTmdbCollection.Clear();
+                }
+
+                if (tmdbCollectionIds.Length == 0)
+                {
+                    return;
+                }
+
+                var cancellationToken = _disposeCts.Token;
+                await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    var boxSets = GetAllBoxSetsFromLibrary();
+                    var movies = GetMoviesFromLibrary();
+                    foreach (var collectionId in tmdbCollectionIds)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        try
                         {
-                            var collectionName = ResolveCollectionNameAsync(collectionId).GetAwaiter().GetResult();
+                            if (!movies.TryGetValue(collectionId, out var collectionMovies))
+                            {
+                                continue;
+                            }
+
+                            var collectionName = await ResolveCollectionNameAsync(collectionId, cancellationToken).ConfigureAwait(false);
                             if (string.IsNullOrEmpty(collectionName))
                             {
                                 continue;
                             }
 
-                            var boxSet = boxSets.FirstOrDefault(b => b?.Name == collectionName);
-                            AddMoviesToCollection(collectionMovies, collectionName, boxSet).GetAwaiter().GetResult();
+                            var boxSet = FindBoxSet(boxSets, collectionId, collectionName);
+                            await AddMoviesToCollection(collectionId, collectionMovies, collectionName, boxSet, cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogError(ex, "自动创建合集失败，CollectionId: {CollectionId}", collectionId);
                         }
                     }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "自动创建合集失败：[CollectionId]", collectionId);
-                    }
                 }
+                finally
+                {
+                    _operationGate.Release();
+                }
+            }
+            catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+            {
+                // 插件卸载时正常退出
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "自动创建合集定时任务执行失败");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _processing, 0);
+                lock (_queueLock)
+                {
+                    if (!_disposed && _queuedTmdbCollection.Count > 0)
+                    {
+                        ScheduleTimerLocked(TimerDelayMilliseconds);
+                    }
+                }
             }
         }
     }

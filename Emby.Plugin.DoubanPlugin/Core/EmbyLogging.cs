@@ -103,6 +103,10 @@ namespace Emby.Plugin.DoubanPlugin.Core
 
                     break;
                 case Microsoft.Extensions.Logging.LogLevel.Warning:
+                    if (exception != null)
+                    {
+                        message = message + Environment.NewLine + exception;
+                    }
                     _logger.Warn(message);
                     break;
                 case Microsoft.Extensions.Logging.LogLevel.Debug:

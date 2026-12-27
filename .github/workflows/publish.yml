@@ -2,25 +2,159 @@ name: Build & Release
 
 on:
   push:
-    tags: ['v*']
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to release (e.g. v1.0.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.tag || '' }}
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - name: Checkout
+        uses: actions/checkout@v4
         with:
-          dotnet-version: '6.0.x'
-      - name: Build
+          fetch-depth: 0
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Resolve and validate version
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          dotnet build Emby.Plugin.DoubanPlugin/Emby.Plugin.DoubanPlugin.csproj -c Release -p:Version=${GITHUB_REF_NAME#v}
-          mkdir -p artifacts/Emby.Plugin.DoubanPlugin
-          cp Emby.Plugin.DoubanPlugin/bin/Release/net6.0/Emby.Plugin.DoubanPlugin.dll artifacts/Emby.Plugin.DoubanPlugin/
-          cd artifacts && zip -r ../emby-douban-plugin.zip Emby.Plugin.DoubanPlugin
-      - uses: svenstaro/upload-release-action@v2
+          set -euo pipefail
+          tag="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Tag must match vMAJOR.MINOR.PATCH: $tag" >&2
+            exit 1
+          fi
+          git rev-parse -q --verify "refs/tags/$tag" >/dev/null
+          version="${tag#v}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Restore
+        run: dotnet restore Emby.Plugin.DoubanPlugin/Emby.Plugin.DoubanPlugin.csproj
+
+      - name: Build
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          dotnet build Emby.Plugin.DoubanPlugin/Emby.Plugin.DoubanPlugin.csproj \
+            -c Release --no-restore \
+            -p:Version="$VERSION" \
+            -p:AssemblyVersion="${VERSION}.0" \
+            -p:FileVersion="${VERSION}.0"
+
+      - name: Package release assets
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          cp Emby.Plugin.DoubanPlugin/bin/Release/net6.0/Emby.Plugin.DoubanPlugin.dll artifacts/
+          touch -t 202001010000 artifacts/Emby.Plugin.DoubanPlugin.dll
+          (cd artifacts && zip -X -j "emby-douban-plugin_${VERSION}.zip" Emby.Plugin.DoubanPlugin.dll)
+          entries="$(unzip -Z1 "artifacts/emby-douban-plugin_${VERSION}.zip")"
+          test "$entries" = "Emby.Plugin.DoubanPlugin.dll"
+          (cd artifacts && sha256sum "emby-douban-plugin_${VERSION}.zip" > "emby-douban-plugin_${VERSION}.zip.sha256")
+          checksum="$(md5sum "artifacts/emby-douban-plugin_${VERSION}.zip" | awk '{print $1}')"
+          cat > artifacts/manifest.json <<EOF
+          [
+            {
+              "guid": "3e0b7a42-9c15-4f8d-a6b2-71d9c4e85f30",
+              "name": "豆瓣元数据插件",
+              "description": "豆瓣元数据插件：影片信息以豆瓣为主源，缺失的剧集数据由 TMDB 补全。支持豆瓣 App 扫码登录与配置导入导出。",
+              "overview": "豆瓣为主源的 Emby 元数据插件，缺失的剧集数据由 TMDB 补全。",
+              "owner": "${GITHUB_REPOSITORY_OWNER}",
+              "category": "Metadata",
+              "versions": [
+                {
+                  "version": "${VERSION}.0",
+                  "changelog": "修复安全与稳定性问题，恢复 TLS 校验，移除硬编码 API Key，并修复 Emby 4.9/4.10 发布与配置问题。",
+                  "targetAbi": "4.9.0.0",
+                  "sourceUrl": "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/emby-douban-plugin_${VERSION}.zip",
+                  "checksum": "${checksum}",
+                  "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+                  "repositoryName": "https://github.com/${GITHUB_REPOSITORY}"
+                }
+              ]
+            }
+          ]
+          EOF
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v4
         with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: ./artifacts/emby-douban-plugin.zip
-          tag: ${{ github.ref }}
-          overwrite: true
+          name: release-assets
+          path: artifacts/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.build.outputs.tag }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets
+
+      - name: Verify release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "release-assets/Emby.Plugin.DoubanPlugin.dll"
+          test -f "release-assets/emby-douban-plugin_${VERSION}.zip"
+          entries="$(unzip -Z1 "release-assets/emby-douban-plugin_${VERSION}.zip")"
+          test "$entries" = "Emby.Plugin.DoubanPlugin.dll"
+          (cd release-assets && sha256sum -c "emby-douban-plugin_${VERSION}.zip.sha256")
+
+      - name: Publish GitHub Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          assets=(
+            "release-assets/Emby.Plugin.DoubanPlugin.dll"
+            "release-assets/emby-douban-plugin_${VERSION}.zip"
+            "release-assets/emby-douban-plugin_${VERSION}.zip.sha256"
+            "release-assets/manifest.json"
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" \
+              --repo "$GH_REPO" \
+              --verify-tag \
+              --title "豆瓣元数据插件 ${TAG}" \
+              --generate-notes
+          fi

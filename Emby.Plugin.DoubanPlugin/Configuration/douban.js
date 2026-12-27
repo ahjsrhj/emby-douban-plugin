@@ -3,12 +3,14 @@ define(['baseView', 'loading', 'globalize', 'emby-linkbutton', 'emby-checkbox', 
 
     var pluginUniqueId = '3e0b7a42-9c15-4f8d-a6b2-71d9c4e85f30';
 
-    var textFields = ['DoubanCookies', 'DoubanImageProxyBaseUrl', 'TmdbApiKey', 'TmdbHost', 'TmdbProxyHost', 'TmdbProxyPort'];
+    var textFields = ['DoubanCookies', 'DoubanImageProxyBaseUrl', 'TmdbApiKey', 'OmdbApiKey', 'TmdbHost', 'TmdbProxyHost', 'TmdbProxyPort'];
     var toggleFields = ['EnableDoubanAvoidRiskControl', 'EnableDoubanLargePoster', 'EnableDoubanBackdropRaw',
         'EnableTmdb', 'EnableTmdbSearch', 'EnableTmdbMatch', 'EnableTmdbBackdrop', 'EnableTmdbLogo',
         'EnableTmdbOfficialRating', 'EnableTmdbAdult', 'EnableTmdbCollection'];
 
     var currentPage = null;
+    var qrPollTimer = null;
+    var qrSessionId = null;
 
     // Emby 的 ServiceStack 序列化结果为 PascalCase，Jellyfin 为 camelCase，这里兼容两种
     function pickField(resp, name) {
@@ -114,12 +116,34 @@ define(['baseView', 'loading', 'globalize', 'emby-linkbutton', 'emby-checkbox', 
 
     // ---------- 扫码登录 ----------
 
-    function startDoubanQrLogin() {
+    function stopQrPolling(cancelSession) {
+        if (qrPollTimer) {
+            clearTimeout(qrPollTimer);
+            qrPollTimer = null;
+        }
 
-        var btn = document.querySelector('#btnDoubanQrLogin');
-        var msg = document.querySelector('#doubanQrMsg');
-        var area = document.querySelector('#doubanQrArea');
-        var img = document.querySelector('#doubanQrImage');
+        var sessionId = qrSessionId;
+        qrSessionId = null;
+        if (cancelSession && sessionId) {
+            var request = ApiClient.ajax({
+                type: 'POST',
+                url: ApiClient.getUrl('Plugins/DoubanPlugin/DoubanQrLoginCancel'),
+                data: { SessionId: sessionId },
+                dataType: 'json'
+            });
+            if (request && request.then) {
+                request.then(function () { }, function () { });
+            }
+        }
+    }
+
+    function startDoubanQrLogin(page) {
+        stopQrPolling(true);
+
+        var btn = page.querySelector('#btnDoubanQrLogin');
+        var msg = page.querySelector('#doubanQrMsg');
+        var area = page.querySelector('#doubanQrArea');
+        var img = page.querySelector('#doubanQrImage');
 
         if (!btn || !msg || !area || !img) {
             return;
@@ -134,38 +158,74 @@ define(['baseView', 'loading', 'globalize', 'emby-linkbutton', 'emby-checkbox', 
             var state = pickField(resp, 'State');
             var sessionId = pickField(resp, 'SessionId');
 
+            if (currentPage !== page || !document.body.contains(page)) {
+                if (sessionId) {
+                    var cancelRequest = ApiClient.ajax({
+                        type: 'POST',
+                        url: ApiClient.getUrl('Plugins/DoubanPlugin/DoubanQrLoginCancel'),
+                        data: { SessionId: sessionId },
+                        dataType: 'json'
+                    });
+                    if (cancelRequest && cancelRequest.then) {
+                        cancelRequest.then(function () { }, function () { });
+                    }
+                }
+                return;
+            }
+
             if (!resp || state === 'expired' || !sessionId) {
                 msg.textContent = pickField(resp, 'Message') || '获取二维码失败，请稍后重试';
                 btn.disabled = false;
                 return;
             }
 
+            qrSessionId = sessionId;
             img.src = ApiClient.getUrl('Plugins/DoubanPlugin/DoubanQrImage?SessionId=' + encodeURIComponent(sessionId));
             msg.textContent = pickField(resp, 'Message') || '请使用豆瓣 App 扫描二维码';
-            pollDoubanQrLogin(sessionId, btn);
+            pollDoubanQrLogin(page, sessionId, btn);
         }, function () {
+            if (currentPage !== page) {
+                return;
+            }
+
             msg.textContent = '获取二维码失败，请稍后重试';
             btn.disabled = false;
         });
     }
 
-    function pollDoubanQrLogin(sessionId, btn) {
+    function pollDoubanQrLogin(page, sessionId, btn) {
+        if (currentPage !== page || !document.body.contains(page)) {
+            stopQrPolling(true);
+            return;
+        }
 
-        var msg = document.querySelector('#doubanQrMsg');
+        var msg = page.querySelector('#doubanQrMsg');
+        var area = page.querySelector('#doubanQrArea');
 
         apiGetJson(ApiClient.getUrl('Plugins/DoubanPlugin/DoubanQrLoginStatus?SessionId=' + encodeURIComponent(sessionId))).then(function (resp) {
 
+            if (currentPage !== page || !document.body.contains(page)) {
+                stopQrPolling(true);
+                return;
+            }
+
             if (!resp) {
+                stopQrPolling(true);
+                msg.textContent = '查询登录状态失败，请重新获取二维码';
+                btn.disabled = false;
                 return;
             }
 
             var state = pickField(resp, 'State');
 
             if (state === 'success') {
+                stopQrPolling(false);
                 var name = pickField(resp, 'Name');
                 msg.textContent = '登录成功' + (name ? '：' + name : '');
                 btn.disabled = false;
-                document.querySelector('#doubanQrArea').style.display = 'none';
+                if (area) {
+                    area.style.display = 'none';
+                }
 
                 // 重新拉取配置，把新写入的 Cookie 显示出来
                 ApiClient.getPluginConfiguration(pluginUniqueId).then(function (config) {
@@ -176,16 +236,24 @@ define(['baseView', 'loading', 'globalize', 'emby-linkbutton', 'emby-checkbox', 
             }
 
             if (state === 'expired') {
+                stopQrPolling(false);
                 msg.textContent = pickField(resp, 'Message') || '登录会话已失效';
                 btn.disabled = false;
                 return;
             }
 
             msg.textContent = pickField(resp, 'Message') || '等待扫码';
-            setTimeout(function () {
-                pollDoubanQrLogin(sessionId, btn);
+            qrPollTimer = setTimeout(function () {
+                qrPollTimer = null;
+                pollDoubanQrLogin(page, sessionId, btn);
             }, 2500);
         }, function () {
+            if (currentPage !== page) {
+                return;
+            }
+
+            stopQrPolling(true);
+            msg.textContent = '查询登录状态失败，请稍后重试';
             btn.disabled = false;
         });
     }
@@ -204,6 +272,10 @@ define(['baseView', 'loading', 'globalize', 'emby-linkbutton', 'emby-checkbox', 
     }
 
     function exportConfig() {
+        if (!window.confirm('导出文件包含豆瓣 Cookie 与 API Key 明文，确定继续？')) {
+            return;
+        }
+
         ApiClient.getPluginConfiguration(pluginUniqueId).then(function (config) {
             var payload = {
                 plugin: 'emby-douban-plugin',
@@ -226,6 +298,7 @@ define(['baseView', 'loading', 'globalize', 'emby-linkbutton', 'emby-checkbox', 
                     EnableTmdbAdult: !!config.EnableTmdbAdult,
                     EnableTmdbCollection: !!config.EnableTmdbCollection,
                     TmdbApiKey: config.TmdbApiKey || '',
+                    OmdbApiKey: config.OmdbApiKey || '',
                     TmdbHost: config.TmdbHost || '',
                     TmdbProxyType: config.TmdbProxyType || '',
                     TmdbProxyHost: config.TmdbProxyHost || '',
@@ -382,6 +455,9 @@ define(['baseView', 'loading', 'globalize', 'emby-linkbutton', 'emby-checkbox', 
         BaseView.apply(this, arguments);
 
         var page = view;
+        if (currentPage && currentPage !== page) {
+            stopQrPolling(true);
+        }
         currentPage = page;
 
         initTabs(page);
@@ -401,7 +477,7 @@ define(['baseView', 'loading', 'globalize', 'emby-linkbutton', 'emby-checkbox', 
         var qrBtn = page.querySelector('#btnDoubanQrLogin');
         if (qrBtn) {
             qrBtn.addEventListener('click', function () {
-                startDoubanQrLogin();
+                startDoubanQrLogin(page);
             });
         }
 
@@ -456,6 +532,13 @@ define(['baseView', 'loading', 'globalize', 'emby-linkbutton', 'emby-checkbox', 
             // 默认以掩码显示
             setCookieVisible(page, false);
         }
+
+        page.addEventListener('viewdestroy', function () {
+            if (currentPage === page) {
+                currentPage = null;
+            }
+            stopQrPolling(true);
+        });
     }
 
     Object.assign(View.prototype, BaseView.prototype);
@@ -467,6 +550,9 @@ define(['baseView', 'loading', 'globalize', 'emby-linkbutton', 'emby-checkbox', 
         loading.show();
 
         var page = this.view;
+        if (currentPage && currentPage !== page) {
+            stopQrPolling(true);
+        }
         currentPage = page;
 
         ApiClient.getPluginConfiguration(pluginUniqueId).then(function (config) {
@@ -475,6 +561,75 @@ define(['baseView', 'loading', 'globalize', 'emby-linkbutton', 'emby-checkbox', 
             loading.hide();
         });
     };
+
+    if (BaseView.prototype.onDestroy) {
+        View.prototype.onDestroy = function () {
+            stopQrPolling(true);
+            return BaseView.prototype.onDestroy.apply(this, arguments);
+        };
+    } else {
+        View.prototype.onDestroy = function () {
+            stopQrPolling(true);
+        };
+    }
+
+    window.addEventListener('beforeunload', function () {
+        stopQrPolling(true);
+    });
+
+    function validateConfig(config) {
+        var tmdbHost = (config.TmdbHost || '').trim();
+        if (tmdbHost && /:\/\/|[\s\/?#@]/.test(tmdbHost)) {
+            return 'TMDB 主机地址只填写域名或 IP，不要包含协议或路径';
+        }
+
+        var imageBase = (config.DoubanImageProxyBaseUrl || '').trim();
+        if (imageBase) {
+            try {
+                var imageUrl = new URL(imageBase);
+                if ((imageUrl.protocol !== 'http:' && imageUrl.protocol !== 'https:')
+                    || imageUrl.username
+                    || imageUrl.search
+                    || imageUrl.hash) {
+                    return '豆瓣图片代理地址必须是有效的 http/https 地址';
+                }
+            } catch (err) {
+                return '豆瓣图片代理地址必须是有效的 http/https 地址';
+            }
+        }
+
+        var proxyType = (config.TmdbProxyType || '').trim().toLowerCase();
+        if (!proxyType) {
+            return '';
+        }
+
+        if (['http', 'https', 'socks5'].indexOf(proxyType) < 0) {
+            return '代理类型仅支持 http、https 或 socks5';
+        }
+
+        var proxyHost = (config.TmdbProxyHost || '').trim();
+        if (!proxyHost || /:\/\/|[\s\/?#@]/.test(proxyHost)) {
+            return '代理主机不能为空，且只填写域名或 IP';
+        }
+
+        var portText = (config.TmdbProxyPort || '').trim();
+        if (!/^\d+$/.test(portText) || Number(portText) < 1 || Number(portText) > 65535) {
+            return '代理端口必须是 1-65535 之间的整数';
+        }
+
+        return '';
+    }
+
+    function showSaveMessage(page, text, ok) {
+        var msg = page.querySelector('#saveMsg');
+        if (!msg) {
+            return;
+        }
+
+        msg.textContent = text;
+        msg.style.color = ok ? '#4caf50' : '#e6a23c';
+        msg.style.display = '';
+    }
 
     function onSubmit(e) {
 
@@ -503,10 +658,24 @@ define(['baseView', 'loading', 'globalize', 'emby-linkbutton', 'emby-checkbox', 
                 config.TmdbProxyType = proxyType.value;
             }
 
-            ApiClient.updatePluginConfiguration(pluginUniqueId, config).then(function (result) {
+            var validationError = validateConfig(config);
+            if (validationError) {
+                loading.hide();
+                showSaveMessage(page, validationError, false);
+                return;
+            }
+
+            return ApiClient.updatePluginConfiguration(pluginUniqueId, config).then(function (result) {
                 Dashboard.processServerConfigurationUpdateResult(result);
+                showSaveMessage(page, '配置已保存并生效', true);
                 loadPage(page, config);
+            }, function () {
+                loading.hide();
+                showSaveMessage(page, '保存失败：请检查代理、URL 与 API Key 配置', false);
             });
+        }, function () {
+            loading.hide();
+            showSaveMessage(page, '读取配置失败，请稍后重试', false);
         });
 
         e.preventDefault();

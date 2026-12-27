@@ -48,7 +48,7 @@ namespace Emby.Plugin.DoubanPlugin.Model
         {
             get
             {
-                return !string.IsNullOrEmpty(AnimeType) && AnimeType.ToUpper() != "SP" && AnimeType.ToUpper() != "OVA" && AnimeType.ToUpper() != "TV";
+                return AnimeType.ToUpperInvariant() is "PV" or "CM" or "OP" or "ED" or "EXTRA" or "BONUS" or "MENU" or "NCED" or "NCOP" or "PREVIEW" or "TRAILER";
             }
         }
 

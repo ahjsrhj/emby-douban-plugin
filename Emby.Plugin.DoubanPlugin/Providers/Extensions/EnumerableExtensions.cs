@@ -11,19 +11,24 @@ namespace Emby.Plugin.DoubanPlugin.Providers
 
         public static IEnumerable<RemoteImageInfo> OrderByLanguageDescending(this IEnumerable<RemoteImageInfo> remoteImageInfos, params string[] requestedLanguages)
         {
-            if (requestedLanguages.Length <= 0)
+            if (requestedLanguages == null || requestedLanguages.Length <= 0)
             {
                 requestedLanguages = new[] { "en" };
             }
 
-            var requestedLanguagePriorityMap = new Dictionary<string, int>();
+            var requestedLanguagePriorityMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < requestedLanguages.Length; i++)
             {
                 if (string.IsNullOrEmpty(requestedLanguages[i]))
                 {
                     continue;
                 }
-                requestedLanguagePriorityMap.Add(NormalizeLanguage(requestedLanguages[i]), MaxPriority - i);
+
+                var normalized = NormalizeLanguage(requestedLanguages[i]);
+                if (!requestedLanguagePriorityMap.ContainsKey(normalized))
+                {
+                    requestedLanguagePriorityMap[normalized] = MaxPriority - i;
+                }
             }
 
             return remoteImageInfos.OrderByDescending(delegate (RemoteImageInfo i)
@@ -49,7 +54,7 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                 return language;
             }
 
-            return language.Split('-')[0].ToLower();
+            return language.Split('-')[0].ToLowerInvariant();
         }
     }
 }

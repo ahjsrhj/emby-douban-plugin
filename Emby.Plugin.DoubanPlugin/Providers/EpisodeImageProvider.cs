@@ -46,9 +46,7 @@ namespace Emby.Plugin.DoubanPlugin.Providers
             var episode = (MediaBrowser.Controller.Entities.TV.Episode)item;
             var series = episode.Series;
 
-            var seriesTmdbId = Convert.ToInt32(series?.GetProviderId(MetadataProviders.Tmdb), CultureInfo.InvariantCulture);
-
-            if (seriesTmdbId <= 0)
+            if (series == null || !TryParsePositiveInt(series.GetProviderId(MetadataProviders.Tmdb), out var seriesTmdbId))
             {
                 this.Log($"[GetEpisodeImages] The seriesTmdbId is empty!");
                 return Enumerable.Empty<RemoteImageInfo>();

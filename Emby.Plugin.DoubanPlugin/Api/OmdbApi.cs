@@ -11,7 +11,6 @@ namespace Emby.Plugin.DoubanPlugin.Api
 {
     public class OmdbApi : IDisposable
     {
-        public const string DEFAULT_API_KEY = "2c9d9507";
         private readonly ILogger<OmdbApi> _logger;
         private readonly IMemoryCache _memoryCache;
         private readonly HttpClient httpClient;
@@ -46,7 +45,8 @@ namespace Emby.Plugin.DoubanPlugin.Api
 
             try
             {
-                var url = $"https://www.omdbapi.com/?i={id}&apikey={DEFAULT_API_KEY}";
+                var apiKey = Plugin.Instance?.Configuration?.OmdbApiKey?.Trim() ?? string.Empty;
+                var url = $"https://www.omdbapi.com/?i={Uri.EscapeDataString(id)}&apikey={Uri.EscapeDataString(apiKey)}";
                 item = await this.httpClient.GetFromJsonAsync<OmdbItem>(url, cancellationToken).ConfigureAwait(false);
                 _memoryCache.Set(cacheKey, item, expiredOption);
                 return item;
@@ -71,12 +71,16 @@ namespace Emby.Plugin.DoubanPlugin.Api
             if (disposing)
             {
                 _memoryCache.Dispose();
+                httpClient.Dispose();
             }
         }
 
         private bool IsEnable()
         {
-            return Plugin.Instance?.Configuration.EnableTmdb ?? true;
+            var config = Plugin.Instance?.Configuration;
+            return config != null
+                && config.EnableTmdb
+                && !string.IsNullOrWhiteSpace(config.OmdbApiKey);
         }
     }
 }

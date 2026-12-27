@@ -1,7 +1,6 @@
 using System;
 using ILogManager = MediaBrowser.Model.Logging.ILogManager;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -43,7 +42,7 @@ namespace Emby.Plugin.DoubanPlugin.ScheduledTasks
         public string Key => "DoubanPluginRefreshMissingMetadata";
 
         /// <inheritdoc />
-        public string Description => "重新刮削之前刮削失败的影片.";
+        public string Description => "重新刮削同时缺少豆瓣和 TMDB ID 的影片/剧集";
 
         /// <inheritdoc />
         public string Category => Plugin.PluginName;
@@ -60,7 +59,7 @@ namespace Emby.Plugin.DoubanPlugin.ScheduledTasks
         {
             _logger.LogInformation("Starting task to refresh items with missing provider IDs.");
 
-            var itemsToRefresh = GetItemsWithoutProviderIds();
+            var itemsToRefresh = GetItemsWithoutProviderIds(cancellationToken);
             int totalItems = itemsToRefresh.Count;
             int processedCount = 0;
 
@@ -79,15 +78,22 @@ namespace Emby.Plugin.DoubanPlugin.ScheduledTasks
 
                 _logger.LogDebug("Queueing refresh for item: {Name} (Id: {Id})", item.Name, item.Id);
 
-                var refreshOptions = new MetadataRefreshOptions(new DoubanPluginDirectoryService())
+                try
                 {
-                    MetadataRefreshMode = MetadataRefreshMode.FullRefresh,
-                    ImageRefreshMode = MetadataRefreshMode.FullRefresh,
-                    ReplaceAllMetadata = false,
-                    ReplaceAllImages = false,
-                };
+                    var refreshOptions = new MetadataRefreshOptions(new DoubanPluginDirectoryService())
+                    {
+                        MetadataRefreshMode = MetadataRefreshMode.FullRefresh,
+                        ImageRefreshMode = MetadataRefreshMode.FullRefresh,
+                        ReplaceAllMetadata = false,
+                        ReplaceAllImages = false,
+                    };
 
-                _providerManager.QueueRefresh(item.InternalId, refreshOptions, RefreshPriority.Normal);
+                    _providerManager.QueueRefresh(item.InternalId, refreshOptions, RefreshPriority.Normal);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Queueing refresh failed for item: {Name} (Id: {Id})", item.Name, item.Id);
+                }
 
                 processedCount++;
                 progress?.Report(processedCount * 100.0 / totalItems);
@@ -99,21 +105,68 @@ namespace Emby.Plugin.DoubanPlugin.ScheduledTasks
             _logger.LogInformation("Finished queueing refreshes for {Count} items.", totalItems);
         }
 
-        private List<BaseItem> GetItemsWithoutProviderIds()
+        private List<BaseItem> GetItemsWithoutProviderIds(CancellationToken cancellationToken)
         {
-            var query = new InternalItemsQuery
+            var result = new List<BaseItem>();
+            var libraries = _libraryManager.QueryItemsCompat(new InternalItemsQuery
             {
-                IncludeItemTypes = new[] { "Movie", "Series" },
-                IsVirtualItem = false,
-                Recursive = true
-            };
+                IncludeItemTypes = new[] { "CollectionFolder" },
+                Parent = _libraryManager.RootFolder,
+            });
 
-            var items = _libraryManager.QueryItemsCompat(query);
+            foreach (var library in libraries)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var typeOptions = _libraryManager.GetLibraryOptions(library)?.TypeOptions;
+                if (typeOptions == null)
+                {
+                    continue;
+                }
 
-            return items.Where(item =>
-                (!item.ProviderIds.ContainsKey(BaseProvider.DoubanProviderId) && !item.HasImage(ImageType.Primary)) ||
-                (File.Exists(item.Path) && !item.HasImage(ImageType.Primary)))
-            .ToList();
+                const int pageSize = 500;
+                var startIndex = 0;
+                while (true)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var items = _libraryManager.QueryItemsCompat(new InternalItemsQuery
+                    {
+                        IncludeItemTypes = new[] { "Movie", "Series" },
+                        IsVirtualItem = false,
+                        Recursive = true,
+                        Parent = library,
+                        StartIndex = startIndex,
+                        Limit = pageSize,
+                    });
+
+                    foreach (var item in items)
+                    {
+                        var itemType = item is MediaBrowser.Controller.Entities.TV.Series ? "Series" : "Movie";
+                        var pluginEnabled = typeOptions.Any(x =>
+                            string.Equals(x.Type, itemType, StringComparison.OrdinalIgnoreCase)
+                            && (x.MetadataFetchers?.Contains(Plugin.PluginName) ?? false));
+                        if (!pluginEnabled)
+                        {
+                            continue;
+                        }
+
+                        var hasDoubanId = !string.IsNullOrWhiteSpace(item.GetProviderId(BaseProvider.DoubanProviderId));
+                        var hasTmdbId = !string.IsNullOrWhiteSpace(item.GetProviderId(MetadataProviders.Tmdb));
+                        if (!hasDoubanId && !hasTmdbId)
+                        {
+                            result.Add(item);
+                        }
+                    }
+
+                    if (items.Count < pageSize)
+                    {
+                        break;
+                    }
+
+                    startIndex += pageSize;
+                }
+            }
+
+            return result;
         }
     }
 }

@@ -137,9 +137,9 @@ namespace Emby.Plugin.DoubanPlugin.Providers
             // jellyfin强制最后一定使用默认的TheMovieDb插件获取一次，这里不太必要（除了使用自己的域名）
             var personTmdbId = info.GetProviderId(MetadataProviders.Tmdb);
             this.Log($"GetPersonMetadata of [personTmdbId]: {personTmdbId}");
-            if (!string.IsNullOrEmpty(personTmdbId))
+            if (TryParsePositiveInt(personTmdbId, out var personTmdbIdValue))
             {
-                return await this.GetMetadataByTmdb(personTmdbId.ToInt(), info, cancellationToken).ConfigureAwait(false);
+                return await this.GetMetadataByTmdb(personTmdbIdValue, info, cancellationToken).ConfigureAwait(false);
             }
 
             return result;

@@ -22,12 +22,11 @@ namespace Emby.Plugin.DoubanPlugin.Api
 {
     public class TmdbApi : IDisposable
     {
-        public const string DEFAULT_API_KEY = "4219e299c89411838049ab0dab19ebd5";
         public const string DEFAULT_API_HOST = "api.tmdb.org";
         private const int CacheDurationInHours = 1;
         private readonly ILogger<TmdbApi> _logger;
         private readonly IMemoryCache _memoryCache;
-        private readonly TMDbClient _tmDbClient;
+        private readonly TMDbClient? _tmDbClient;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="TmdbApi"/> class.
@@ -37,12 +36,25 @@ namespace Emby.Plugin.DoubanPlugin.Api
             _logger = loggerFactory.CreateLogger<TmdbApi>();
             _memoryCache = new MemoryCache(new MemoryCacheOptions());
             var config = Plugin.Instance?.Configuration;
-            var apiKey = string.IsNullOrEmpty(config?.TmdbApiKey) ? DEFAULT_API_KEY : config.TmdbApiKey;
-            var host = string.IsNullOrEmpty(config?.TmdbHost) ? DEFAULT_API_HOST : config.TmdbHost;
-            _tmDbClient = new TMDbClient(apiKey, true, host, null, config?.GetTmdbWebProxy());
-            _tmDbClient.Timeout = TimeSpan.FromSeconds(10);
-            // Not really interested in NotFoundException
-            _tmDbClient.ThrowApiExceptions = false;
+            var apiKey = config?.TmdbApiKey?.Trim() ?? string.Empty;
+            if (string.IsNullOrEmpty(apiKey))
+            {
+                _logger.LogInformation("未配置 TMDB API Key，TMDB 补全功能已禁用");
+                return;
+            }
+
+            try
+            {
+                _tmDbClient = new TMDbClient(apiKey, true, config?.GetTmdbHost() ?? DEFAULT_API_HOST, null, config?.GetTmdbWebProxy());
+                _tmDbClient.Timeout = TimeSpan.FromSeconds(10);
+                // Not really interested in NotFoundException
+                _tmDbClient.ThrowApiExceptions = false;
+            }
+            catch (Exception ex)
+            {
+                _tmDbClient = null;
+                _logger.LogError(ex, "初始化 TMDB 客户端失败，TMDB 补全功能已禁用");
+            }
         }
 
         /// <summary>
@@ -146,27 +158,40 @@ namespace Emby.Plugin.DoubanPlugin.Api
         /// <returns>The TMDb collection or null if not found.</returns>
         public async Task<Collection?> GetCollectionAsync(int tmdbId, string language, string imageLanguages, CancellationToken cancellationToken)
         {
+            if (!this.IsEnable())
+            {
+                return null;
+            }
+
             var key = $"collection-{tmdbId.ToString(CultureInfo.InvariantCulture)}-{language}-{imageLanguages}";
             if (_memoryCache.TryGetValue(key, out Collection collection))
             {
                 return collection;
             }
 
-            await EnsureClientConfigAsync().ConfigureAwait(false);
-
-            collection = await _tmDbClient.GetCollectionAsync(
-                tmdbId,
-                NormalizeLanguage(language),
-                GetImageLanguagesParam(imageLanguages),
-                CollectionMethods.Images,
-                cancellationToken).ConfigureAwait(false);
-
-            if (collection != null)
+            try
             {
-                _memoryCache.Set(key, collection, TimeSpan.FromHours(CacheDurationInHours));
-            }
+                await EnsureClientConfigAsync().ConfigureAwait(false);
 
-            return collection;
+                collection = await _tmDbClient!.GetCollectionAsync(
+                    tmdbId,
+                    NormalizeLanguage(language),
+                    GetImageLanguagesParam(imageLanguages),
+                    CollectionMethods.Images,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (collection != null)
+                {
+                    _memoryCache.Set(key, collection, TimeSpan.FromHours(CacheDurationInHours));
+                }
+
+                return collection;
+            }
+            catch (Exception ex)
+            {
+                this._logger.LogError(ex, ex.Message);
+                return null;
+            }
         }
 
         /// <summary>
@@ -293,7 +318,7 @@ namespace Emby.Plugin.DoubanPlugin.Api
                 await EnsureClientConfigAsync().ConfigureAwait(false);
 
                 var series = await GetSeriesAsync(tvShowId, language, imageLanguages, cancellationToken).ConfigureAwait(false);
-                var episodeGroupId = series?.EpisodeGroups.Results.Find(g => g.Type == groupType)?.Id;
+                var episodeGroupId = series?.EpisodeGroups?.Results?.Find(g => g.Type == groupType)?.Id;
 
                 if (episodeGroupId is null)
                 {
@@ -584,17 +609,18 @@ namespace Emby.Plugin.DoubanPlugin.Api
                 await EnsureClientConfigAsync().ConfigureAwait(false);
 
                 var searchResults = await _tmDbClient
-                    .SearchTvShowAsync(name, NormalizeLanguage(language), includeAdult: Plugin.Instance.Configuration.EnableTmdbAdult, cancellationToken: cancellationToken)
+                    .SearchTvShowAsync(name, NormalizeLanguage(language), includeAdult: Plugin.Instance?.Configuration?.EnableTmdbAdult ?? false, cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
 
-                if (searchResults.Results.Count > 0)
+                var results = searchResults?.Results ?? new List<SearchTv>();
+                if (results.Count > 0)
                 {
                     _memoryCache.Set(key, searchResults, TimeSpan.FromHours(CacheDurationInHours));
                 }
 
-                return searchResults.Results;
+                return results;
             }
-            catch (Exception ex)
+            catch (Exception)
             {
                 return new List<SearchTv>();
             }
@@ -624,15 +650,16 @@ namespace Emby.Plugin.DoubanPlugin.Api
                 await EnsureClientConfigAsync().ConfigureAwait(false);
 
                 var searchResults = await _tmDbClient
-                    .SearchPersonAsync(name, includeAdult: Plugin.Instance.Configuration.EnableTmdbAdult, cancellationToken: cancellationToken)
+                    .SearchPersonAsync(name, includeAdult: Plugin.Instance?.Configuration?.EnableTmdbAdult ?? false, cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
 
-                if (searchResults.Results.Count > 0)
+                var results = searchResults?.Results ?? new List<SearchPerson>();
+                if (results.Count > 0)
                 {
                     _memoryCache.Set(key, searchResults, TimeSpan.FromHours(CacheDurationInHours));
                 }
 
-                return searchResults.Results;
+                return results;
             }
             catch (Exception ex)
             {
@@ -679,15 +706,16 @@ namespace Emby.Plugin.DoubanPlugin.Api
                 await EnsureClientConfigAsync().ConfigureAwait(false);
 
                 var searchResults = await _tmDbClient
-                    .SearchMovieAsync(name, NormalizeLanguage(language), includeAdult: Plugin.Instance.Configuration.EnableTmdbAdult, year: year, cancellationToken: cancellationToken)
+                    .SearchMovieAsync(name, NormalizeLanguage(language), includeAdult: Plugin.Instance?.Configuration?.EnableTmdbAdult ?? false, year: year, cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
 
-                if (searchResults.Results.Count > 0)
+                var results = searchResults?.Results ?? new List<SearchMovie>();
+                if (results.Count > 0)
                 {
                     _memoryCache.Set(key, searchResults, TimeSpan.FromHours(CacheDurationInHours));
                 }
 
-                return searchResults.Results;
+                return results;
             }
             catch (Exception ex)
             {
@@ -724,12 +752,13 @@ namespace Emby.Plugin.DoubanPlugin.Api
                     .SearchCollectionAsync(name, NormalizeLanguage(language), cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
 
-                if (searchResults.Results.Count > 0)
+                var results = searchResults?.Results ?? new List<SearchCollection>();
+                if (results.Count > 0)
                 {
                     _memoryCache.Set(key, searchResults, TimeSpan.FromHours(CacheDurationInHours));
                 }
 
-                return searchResults.Results;
+                return results;
             }
             catch (Exception ex)
             {
@@ -745,12 +774,7 @@ namespace Emby.Plugin.DoubanPlugin.Api
         /// <returns>The absolute URL.</returns>
         public string? GetPosterUrl(string posterPath)
         {
-            if (string.IsNullOrEmpty(posterPath))
-            {
-                return null;
-            }
-
-            return _tmDbClient.GetImageUrl(_tmDbClient.Config.Images.PosterSizes[^1], posterPath, true).ToString();
+            return GetImageUrl(posterPath, images => images.PosterSizes);
         }
 
         /// <summary>
@@ -760,12 +784,7 @@ namespace Emby.Plugin.DoubanPlugin.Api
         /// <returns>The absolute URL.</returns>
         public string? GetBackdropUrl(string posterPath)
         {
-            if (string.IsNullOrEmpty(posterPath))
-            {
-                return null;
-            }
-
-            return _tmDbClient.GetImageUrl(_tmDbClient.Config.Images.BackdropSizes[^1], posterPath, true).ToString();
+            return GetImageUrl(posterPath, images => images.BackdropSizes);
         }
 
         /// <summary>
@@ -775,12 +794,7 @@ namespace Emby.Plugin.DoubanPlugin.Api
         /// <returns>The absolute URL.</returns>
         public string? GetProfileUrl(string actorProfilePath)
         {
-            if (string.IsNullOrEmpty(actorProfilePath))
-            {
-                return null;
-            }
-
-            return _tmDbClient.GetImageUrl(_tmDbClient.Config.Images.ProfileSizes[^1], actorProfilePath, true).ToString();
+            return GetImageUrl(actorProfilePath, images => images.ProfileSizes);
         }
 
         /// <summary>
@@ -790,22 +804,12 @@ namespace Emby.Plugin.DoubanPlugin.Api
         /// <returns>The absolute URL.</returns>
         public string? GetStillUrl(string filePath)
         {
-            if (string.IsNullOrEmpty(filePath))
-            {
-                return null;
-            }
-
-            return _tmDbClient.GetImageUrl(_tmDbClient.Config.Images.StillSizes[^1], filePath, true).ToString();
+            return GetImageUrl(filePath, images => images.StillSizes);
         }
 
         public string? GetLogoUrl(string filePath)
         {
-            if (string.IsNullOrEmpty(filePath))
-            {
-                return null;
-            }
-
-            return _tmDbClient.GetImageUrl(_tmDbClient.Config.Images.LogoSizes[^1], filePath, true).ToString();
+            return GetImageUrl(filePath, images => images.LogoSizes);
         }
 
         /// <inheritdoc />
@@ -824,13 +828,13 @@ namespace Emby.Plugin.DoubanPlugin.Api
             if (disposing)
             {
                 _memoryCache.Dispose();
-                _tmDbClient.Dispose();
+                _tmDbClient?.Dispose();
             }
         }
 
         private Task EnsureClientConfigAsync()
         {
-            return !_tmDbClient.HasConfig ? _tmDbClient.GetConfigAsync() : Task.CompletedTask;
+            return _tmDbClient != null && !_tmDbClient.HasConfig ? _tmDbClient.GetConfigAsync() : Task.CompletedTask;
         }
 
         /// <summary>
@@ -900,7 +904,35 @@ namespace Emby.Plugin.DoubanPlugin.Api
 
         private bool IsEnable()
         {
-            return Plugin.Instance?.Configuration.EnableTmdb ?? true;
+            var config = Plugin.Instance?.Configuration;
+            return _tmDbClient != null
+                && config != null
+                && config.EnableTmdb
+                && !string.IsNullOrWhiteSpace(config.TmdbApiKey);
+        }
+
+        private string? GetImageUrl(string? filePath, Func<ConfigImageTypes, List<string>> sizeSelector)
+        {
+            if (string.IsNullOrEmpty(filePath) || !IsEnable() || _tmDbClient == null)
+            {
+                return null;
+            }
+
+            try
+            {
+                var sizes = sizeSelector(_tmDbClient.Config.Images);
+                if (sizes == null || sizes.Count == 0)
+                {
+                    return null;
+                }
+
+                return _tmDbClient.GetImageUrl(sizes[^1], filePath, true).ToString();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "获取 TMDB 图片地址失败");
+                return null;
+            }
         }
 
     }

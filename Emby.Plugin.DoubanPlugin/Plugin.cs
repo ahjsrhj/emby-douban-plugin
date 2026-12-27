@@ -15,6 +15,8 @@ namespace Emby.Plugin.DoubanPlugin;
 /// </summary>
 public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 {
+    internal static readonly object ConfigurationLock = new object();
+
     /// <summary>
     /// Gets the provider name.
     /// </summary>
@@ -62,6 +64,48 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     /// Gets the current plugin instance.
     /// </summary>
     public static Plugin? Instance { get; private set; }
+
+    /// <inheritdoc />
+    public override void UpdateConfiguration(BasePluginConfiguration configuration)
+    {
+        if (configuration is PluginConfiguration pluginConfiguration
+            && !pluginConfiguration.TryValidate(out var error))
+        {
+            throw new ArgumentException(error, nameof(configuration));
+        }
+
+        lock (ConfigurationLock)
+        {
+            base.UpdateConfiguration(configuration);
+        }
+    }
+
+    /// <summary>
+    /// 在插件级锁内复制、修改并校验配置，避免导入、扫码与页面保存互相覆盖。
+    /// </summary>
+    internal static bool TryUpdateConfiguration(Action<PluginConfiguration> update, out string error)
+    {
+        error = string.Empty;
+        var plugin = Instance;
+        if (plugin == null)
+        {
+            error = "插件未初始化";
+            return false;
+        }
+
+        lock (ConfigurationLock)
+        {
+            var configuration = (plugin.Configuration ?? new PluginConfiguration()).Clone();
+            update(configuration);
+            if (!configuration.TryValidate(out error))
+            {
+                return false;
+            }
+
+            plugin.UpdateConfiguration(configuration);
+            return true;
+        }
+    }
 
     /// <inheritdoc />
     public IEnumerable<PluginPageInfo> GetPages()

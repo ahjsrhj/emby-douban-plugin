@@ -85,6 +85,25 @@ namespace Emby.Plugin.DoubanPlugin.Providers
             var sid = info.GetProviderId(DoubanProviderId);
             var tmdbId = info.GetProviderId(MetadataProviders.Tmdb);
             var metaSource = info.GetMetaSource(Plugin.ProviderId);
+
+            var attrDoubanId = this.GetDoubanIdByFileNameAttribute(fileName);
+            var attrTmdbId = this.GetTmdbIdByFileNameAttribute(fileName);
+            if (!string.IsNullOrWhiteSpace(attrDoubanId))
+            {
+                sid = attrDoubanId;
+                metaSource = MetaSource.Douban;
+            }
+            else if (!string.IsNullOrWhiteSpace(attrTmdbId))
+            {
+                tmdbId = attrTmdbId;
+                metaSource = MetaSource.Tmdb;
+            }
+
+            if (!string.IsNullOrWhiteSpace(attrTmdbId))
+            {
+                tmdbId = attrTmdbId;
+            }
+
             // 注意：会存在元数据有tmdbId，但metaSource没值的情况（之前由TMDB插件刮削导致）
             var hasTmdbMeta = metaSource == MetaSource.Tmdb && !string.IsNullOrEmpty(tmdbId);
             var hasDoubanMeta = metaSource != MetaSource.Tmdb && !string.IsNullOrEmpty(sid);
@@ -98,13 +117,6 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                     tmdbId = await this.GuestByTmdbAsync(info, cancellationToken).ConfigureAwait(false);
                     metaSource = MetaSource.Tmdb;
                 }
-            }
-
-            // 文件名中用户显式指定的[doubanid-xxx]优先级最高，应覆盖已有的豆瓣id
-            var attrDoubanId = this.GetDoubanIdByFileNameAttribute(fileName);
-            if (!string.IsNullOrWhiteSpace(attrDoubanId))
-            {
-                sid = attrDoubanId;
             }
 
             if (metaSource != MetaSource.Tmdb && !string.IsNullOrEmpty(sid))
@@ -139,13 +151,8 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                     item.SetProviderId(MetadataProviders.Imdb, newImdbId);
                 }
 
-                // 文件名中用户显式指定的[tmdbid-xxx]优先级最高，其次使用已有的tmdbId，都不应被imdb反查或搜索匹配的结果覆盖
-                var attrTmdbId = this.GetTmdbIdByFileNameAttribute(fileName);
-                if (!string.IsNullOrEmpty(attrTmdbId))
-                {
-                    tmdbId = attrTmdbId;
-                }
-                else if (string.IsNullOrEmpty(tmdbId))
+                // 显式指定和已有 tmdbId 不应被 imdb 反查或搜索匹配结果覆盖
+                if (string.IsNullOrEmpty(tmdbId))
                 {
                     // 无用户指定和已有tmdbId时，才通过imdb反查或搜索匹配获取
                     tmdbId = await this.FindTmdbId(seriesName, subject.Imdb, subject.Year, info, cancellationToken).ConfigureAwait(false);
@@ -199,9 +206,14 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                 return result;
             }
 
+            if (!TryParsePositiveInt(tmdbId, out var tmdbIdValue))
+            {
+                return result;
+            }
+
             this.Log($"GetSeriesMetadata of tmdb [id]: \"{tmdbId}\"");
             var tvShow = await _tmdbApi
-                .GetSeriesAsync(Convert.ToInt32(tmdbId, CultureInfo.InvariantCulture), info.MetadataLanguage, info.MetadataLanguage, cancellationToken)
+                .GetSeriesAsync(tmdbIdValue, info.MetadataLanguage, info.MetadataLanguage, cancellationToken)
                 .ConfigureAwait(false);
 
             if (tvShow == null)
@@ -258,20 +270,24 @@ namespace Emby.Plugin.DoubanPlugin.Providers
             return null;
         }
 
-        private async Task<String?> GetTmdbOfficialRating(ItemLookupInfo info, string tmdbId, CancellationToken cancellationToken)
+        private async Task<string?> GetTmdbOfficialRating(ItemLookupInfo info, string tmdbId, CancellationToken cancellationToken)
         {
+            if (!TryParsePositiveInt(tmdbId, out var tmdbIdValue))
+            {
+                return null;
+            }
 
             var tvShow = await _tmdbApi
-                            .GetSeriesAsync(Convert.ToInt32(tmdbId, CultureInfo.InvariantCulture), info.MetadataLanguage, info.MetadataLanguage, cancellationToken)
+                            .GetSeriesAsync(tmdbIdValue, info.MetadataLanguage, info.MetadataLanguage, cancellationToken)
                             .ConfigureAwait(false);
             return this.GetTmdbOfficialRatingByData(tvShow, info.MetadataCountryCode);
         }
 
-        private String GetTmdbOfficialRatingByData(TvShow? tvShow, string preferredCountryCode)
+        private string? GetTmdbOfficialRatingByData(TvShow? tvShow, string preferredCountryCode)
         {
             if (tvShow != null)
             {
-                var contentRatings = tvShow.ContentRatings.Results ?? new List<ContentRating>();
+                var contentRatings = tvShow.ContentRatings?.Results ?? new List<ContentRating>();
 
                 var ourRelease = contentRatings.FirstOrDefault(c => string.Equals(c.Iso_3166_1, preferredCountryCode, StringComparison.OrdinalIgnoreCase));
                 var usRelease = contentRatings.FirstOrDefault(c => string.Equals(c.Iso_3166_1, "US", StringComparison.OrdinalIgnoreCase));
@@ -325,7 +341,9 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                     series.AddTag(seriesResult.Keywords.Results[i].Name);
                 }
             }
-            series.RunTimeTicks = seriesResult.EpisodeRunTime.Select(i => TimeSpan.FromMinutes(i).Ticks).FirstOrDefault();
+            series.RunTimeTicks = seriesResult.EpisodeRunTime?
+                .Select(i => TimeSpan.FromMinutes(i).Ticks)
+                .FirstOrDefault();
 
             if (string.Equals(seriesResult.Status, "Ended", StringComparison.OrdinalIgnoreCase))
             {
@@ -372,6 +390,11 @@ namespace Emby.Plugin.DoubanPlugin.Providers
             {
                 foreach (var actor in seriesResult.Credits.Cast.OrderBy(a => a.Order).Take(Configuration.PluginConfiguration.MAX_CAST_MEMBERS))
                 {
+                    if (string.IsNullOrWhiteSpace(actor.Name))
+                    {
+                        continue;
+                    }
+
                     var personInfo = new PersonInfo
                     {
                         Name = actor.Name.Trim(),
@@ -406,6 +429,11 @@ namespace Emby.Plugin.DoubanPlugin.Providers
 
                 foreach (var person in seriesResult.Credits.Crew)
                 {
+                    if (string.IsNullOrWhiteSpace(person.Name))
+                    {
+                        continue;
+                    }
+
                     // Normalize this
                     var type = MapCrewToPersonType(person);
 
@@ -419,12 +447,12 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                     {
                         Name = person.Name.Trim(),
                         Role = person.Job,
-                        Type = type == PersonType.Director ? PersonType.Director : (type == PersonType.Producer ? PersonType.Producer : PersonType.Actor),
+                        Type = type,
                     };
 
                     if (!string.IsNullOrWhiteSpace(person.ProfilePath))
                     {
-                        personInfo.ImageUrl = this._tmdbApi.GetPosterUrl(person.ProfilePath);
+                        personInfo.ImageUrl = this._tmdbApi.GetProfileUrl(person.ProfilePath);
                     }
 
                     if (person.Id > 0)

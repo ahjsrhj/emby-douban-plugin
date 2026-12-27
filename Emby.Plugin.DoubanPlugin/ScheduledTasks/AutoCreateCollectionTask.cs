@@ -14,7 +14,7 @@ namespace Emby.Plugin.DoubanPlugin.ScheduledTasks
     /// <summary>
     /// 扫描媒体库自动创建合集。
     /// </summary>
-    public class AutoCreateCollectionTask : IScheduledTask
+    public class AutoCreateCollectionTask : IScheduledTask, IDisposable
     {
         private readonly BoxSetManager _boxSetManager;
         private readonly ILogger _logger;
@@ -56,8 +56,15 @@ namespace Emby.Plugin.DoubanPlugin.ScheduledTasks
         public async Task Execute(CancellationToken cancellationToken, IProgress<double> progress)
         {
             _logger.LogInformation("开始扫描媒体库自动创建合集...");
-            await _boxSetManager.ScanLibrary(progress).ConfigureAwait(false);
+            await _boxSetManager.ScanLibrary(progress, cancellationToken).ConfigureAwait(false);
             _logger.LogInformation("扫描媒体库自动创建合集执行完成");
+        }
+
+        /// <inheritdoc />
+        public void Dispose()
+        {
+            _boxSetManager.Dispose();
+            GC.SuppressFinalize(this);
         }
     }
 }

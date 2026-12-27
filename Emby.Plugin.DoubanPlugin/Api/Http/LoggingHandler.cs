@@ -21,7 +21,12 @@ namespace Emby.Plugin.DoubanPlugin.Api.Http
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            _logger.LogInformation((request.RequestUri?.ToString() ?? string.Empty));
+            var uri = request.RequestUri;
+            _logger.LogInformation(
+                "{Scheme}://{Host}{Path}",
+                uri?.Scheme ?? string.Empty,
+                uri?.Host ?? string.Empty,
+                uri?.AbsolutePath ?? string.Empty);
 
             return await base.SendAsync(request, cancellationToken);
         }

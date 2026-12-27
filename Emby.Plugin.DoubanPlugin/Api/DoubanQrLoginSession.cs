@@ -29,10 +29,14 @@ namespace Emby.Plugin.DoubanPlugin.Api
         private const string AccountsBase = "https://accounts.douban.com/";
         private const string QrCodeApi = AccountsBase + "j/mobile/login/qrlogin_code";
         private const string QrStatusApi = AccountsBase + "j/mobile/login/qrlogin_status";
+        private static readonly TimeSpan SessionLifetime = TimeSpan.FromMinutes(3);
+        private static readonly TimeSpan MinimumRequestInterval = TimeSpan.FromSeconds(1);
 
         private readonly CookieContainer _cookieContainer = new CookieContainer();
         private readonly HttpClient _httpClient;
-        private bool _disposed;
+        private readonly SemaphoreSlim _operationLock = new SemaphoreSlim(1, 1);
+        private int _disposed;
+        private DateTimeOffset _lastRequestAt = DateTimeOffset.MinValue;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="DoubanQrLoginSession"/> class.
@@ -53,7 +57,18 @@ namespace Emby.Plugin.DoubanPlugin.Api
             _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", DoubanApi.HTTP_USER_AGENT);
             _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("Referer", AccountsBase + "passport/login");
             _httpClient.DefaultRequestHeaders.TryAddWithoutValidation("Origin", "https://accounts.douban.com");
+            CreatedAtUtc = DateTimeOffset.UtcNow;
         }
+
+        /// <summary>
+        /// Gets the session creation time.
+        /// </summary>
+        public DateTimeOffset CreatedAtUtc { get; }
+
+        /// <summary>
+        /// Gets a value indicating whether the session has exceeded its lifetime.
+        /// </summary>
+        public bool IsExpired => DateTimeOffset.UtcNow - CreatedAtUtc >= SessionLifetime;
 
         /// <summary>
         /// 获取二维码对应的登录码。
@@ -77,25 +92,45 @@ namespace Emby.Plugin.DoubanPlugin.Api
         /// <returns>创建成功返回 true。</returns>
         public async Task<bool> CreateAsync(CancellationToken cancellationToken)
         {
-            using var content = new StringContent("{}", Encoding.UTF8, "application/json");
-            using var response = await _httpClient
-                .PostAsync(new Uri(QrCodeApi), content, cancellationToken)
-                .ConfigureAwait(false);
-
-            var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            using var document = JsonDocument.Parse(body);
-            var root = document.RootElement;
-
-            if (!root.TryGetProperty("payload", out var payload))
+            await _operationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                return false;
+                ThrowIfDisposed();
+                await WaitForMinimumRequestIntervalAsync(cancellationToken).ConfigureAwait(false);
+
+                using var content = new StringContent("{}", Encoding.UTF8, "application/json");
+                using var response = await _httpClient
+                    .PostAsync(new Uri(QrCodeApi), content, cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    return false;
+                }
+
+                var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                using var document = JsonDocument.Parse(body);
+                var root = document.RootElement;
+
+                if (!root.TryGetProperty("payload", out var payload))
+                {
+                    return false;
+                }
+
+                Code = payload.TryGetProperty("code", out var code) ? code.GetString() : null;
+                ImageUrl = payload.TryGetProperty("img", out var img) ? img.GetString() : null;
+                LoginUrl = payload.TryGetProperty("login_url", out var url) ? url.GetString() : null;
+                if (!string.IsNullOrWhiteSpace(ImageUrl))
+                {
+                    ImageUrl = new Uri(new Uri(AccountsBase), ImageUrl).AbsoluteUri;
+                }
+
+                return !string.IsNullOrEmpty(Code) && !string.IsNullOrEmpty(ImageUrl);
             }
-
-            Code = payload.TryGetProperty("code", out var code) ? code.GetString() : null;
-            ImageUrl = payload.TryGetProperty("img", out var img) ? img.GetString() : null;
-            LoginUrl = payload.TryGetProperty("login_url", out var url) ? url.GetString() : null;
-
-            return !string.IsNullOrEmpty(Code) && !string.IsNullOrEmpty(ImageUrl);
+            finally
+            {
+                _operationLock.Release();
+            }
         }
 
         /// <summary>
@@ -105,26 +140,42 @@ namespace Emby.Plugin.DoubanPlugin.Api
         /// <returns>登录状态：pending / scan / login。</returns>
         public async Task<string> PollAsync(CancellationToken cancellationToken)
         {
-            var form = new FormUrlEncodedContent(new Dictionary<string, string>
+            await _operationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                ["code"] = Code ?? string.Empty
-            });
+                ThrowIfDisposed();
+                await WaitForMinimumRequestIntervalAsync(cancellationToken).ConfigureAwait(false);
 
-            using var response = await _httpClient
-                .PostAsync(new Uri(QrStatusApi), form, cancellationToken)
-                .ConfigureAwait(false);
+                using var form = new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    ["code"] = Code ?? string.Empty
+                });
 
-            var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-            using var document = JsonDocument.Parse(body);
-            var root = document.RootElement;
+                using var response = await _httpClient
+                    .PostAsync(new Uri(QrStatusApi), form, cancellationToken)
+                    .ConfigureAwait(false);
 
-            if (root.TryGetProperty("payload", out var payload)
-                && payload.TryGetProperty("login_status", out var status))
-            {
-                return status.GetString() ?? "pending";
+                if (!response.IsSuccessStatusCode)
+                {
+                    return "error";
+                }
+
+                var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+                using var document = JsonDocument.Parse(body);
+                var root = document.RootElement;
+
+                if (root.TryGetProperty("payload", out var payload)
+                    && payload.TryGetProperty("login_status", out var status))
+                {
+                    return (status.GetString() ?? "pending").Trim().ToLowerInvariant();
+                }
+
+                return "expired";
             }
-
-            return "pending";
+            finally
+            {
+                _operationLock.Release();
+            }
         }
 
         /// <summary>
@@ -163,33 +214,78 @@ namespace Emby.Plugin.DoubanPlugin.Api
         /// <returns>PNG 图片字节，失败时返回空数组。</returns>
         public async Task<byte[]> GetQrImageAsync(CancellationToken cancellationToken)
         {
-            if (string.IsNullOrEmpty(ImageUrl))
+            await _operationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                return Array.Empty<byte>();
+                ThrowIfDisposed();
+                if (string.IsNullOrEmpty(ImageUrl) || !IsAllowedQrImageUrl(ImageUrl))
+                {
+                    return Array.Empty<byte>();
+                }
+
+                using var response = await _httpClient
+                    .GetAsync(new Uri(ImageUrl), cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (!response.IsSuccessStatusCode)
+                {
+                    return Array.Empty<byte>();
+                }
+
+                return await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
             }
-
-            using var response = await _httpClient
-                .GetAsync(new Uri(ImageUrl), cancellationToken)
-                .ConfigureAwait(false);
-
-            if (!response.IsSuccessStatusCode)
+            finally
             {
-                return Array.Empty<byte>();
+                _operationLock.Release();
             }
-
-            return await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
         }
 
         /// <inheritdoc />
         public void Dispose()
         {
-            if (_disposed)
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
             {
                 return;
             }
 
-            _disposed = true;
+            _httpClient.CancelPendingRequests();
             _httpClient.Dispose();
+        }
+
+        private void ThrowIfDisposed()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                throw new ObjectDisposedException(nameof(DoubanQrLoginSession));
+            }
+        }
+
+        private async Task WaitForMinimumRequestIntervalAsync(CancellationToken cancellationToken)
+        {
+            var elapsed = DateTimeOffset.UtcNow - _lastRequestAt;
+            if (elapsed < MinimumRequestInterval)
+            {
+                await Task.Delay(MinimumRequestInterval - elapsed, cancellationToken).ConfigureAwait(false);
+            }
+
+            _lastRequestAt = DateTimeOffset.UtcNow;
+        }
+
+        private static bool IsAllowedQrImageUrl(string url)
+        {
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)
+                || !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+                || !string.IsNullOrEmpty(uri.UserInfo)
+                || uri.Port != 443)
+            {
+                return false;
+            }
+
+            var host = uri.IdnHost;
+            return string.Equals(host, "douban.com", StringComparison.OrdinalIgnoreCase)
+                || host.EndsWith(".douban.com", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(host, "doubanio.com", StringComparison.OrdinalIgnoreCase)
+                || host.EndsWith(".doubanio.com", StringComparison.OrdinalIgnoreCase);
         }
     }
 }

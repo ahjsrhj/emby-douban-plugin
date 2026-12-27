@@ -1,6 +1,6 @@
 <div is="emby-scroller" class="view flex flex-direction-column scrollFrameY flex-grow withTabs"
     data-horizontal="false" data-forcescrollbar="true" data-centerfocus="true" data-bindheader="true"
-    data-title="豆瓣元数据插件" data-helpurl="https://gitee.com/sqb_whu/emby-douban-plugin"
+    data-title="豆瓣元数据插件" data-helpurl="https://github.com/ahjsrhj/emby-douban-plugin"
     data-controller="__plugin/doubanpluginjs">
 
     <style>
@@ -70,7 +70,7 @@
                 <div class="fieldDescription">
                     影片信息以<strong>豆瓣</strong>为主源，缺失的剧集数据由 <strong>TMDB</strong> 补全；
                     支持豆瓣 App 扫码登录、配置导出导入与动漫命名。
-                    <a is="emby-linkbutton" class="button-link" href="https://gitee.com/sqb_whu/emby-douban-plugin" target="_blank">项目主页</a>
+                    <a is="emby-linkbutton" class="button-link" href="https://github.com/ahjsrhj/emby-douban-plugin" target="_blank">项目主页</a>
                 </div>
             </div>
 
@@ -219,7 +219,14 @@
 
                         <div class="inputContainer">
                             <label class="inputLabel inputLabel-float inputLabelUnfocused" for="TmdbApiKey">TMDB API Key</label>
-                            <input is="emby-input" type="text" id="TmdbApiKey" name="TmdbApiKey" />
+                            <input is="emby-input" type="password" id="TmdbApiKey" name="TmdbApiKey" autocomplete="off" />
+                            <div class="fieldDescription">请填写自己的 TMDB API Key；留空时自动禁用 TMDB 补全，不影响豆瓣刮削。</div>
+                        </div>
+
+                        <div class="inputContainer">
+                            <label class="inputLabel inputLabel-float inputLabelUnfocused" for="OmdbApiKey">OMDb API Key（可选）</label>
+                            <input is="emby-input" type="password" id="OmdbApiKey" name="OmdbApiKey" autocomplete="off" />
+                            <div class="fieldDescription">用于修正旧 IMDb ID；留空时跳过 OMDb 探测，不影响豆瓣与 TMDB。</div>
                         </div>
 
                         <div class="inputContainer">
@@ -265,7 +272,7 @@
                                 导入后立即生效，无需重启 Emby。
                             </div>
                             <div class="fieldDescription" style="color:#e6a23c;">
-                                注意：导出文件含有豆瓣 Cookie 等敏感信息，请勿分享给他人。
+                                注意：导出文件含有豆瓣 Cookie 与 API Key 明文，请勿分享给他人。
                             </div>
                             <div id="transferMsg" class="fieldDescription" style="display:none;"></div>
                         </div>
@@ -275,6 +282,7 @@
 
             <div>
                 <button is="emby-button" type="submit" class="raised button-submit block emby-button"><span>保存</span></button>
+                <div id="saveMsg" class="fieldDescription" style="display:none;margin-top:.5em;"></div>
             </div>
         </form>
     </div>

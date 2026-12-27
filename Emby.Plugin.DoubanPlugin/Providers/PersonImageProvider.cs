@@ -8,7 +8,9 @@ using MediaBrowser.Model.Configuration;
 using MediaBrowser.Model.Entities;
 using MediaBrowser.Model.Providers;
 using Microsoft.Extensions.Logging;
+using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
@@ -44,7 +46,7 @@ namespace Emby.Plugin.DoubanPlugin.Providers
             if (!string.IsNullOrEmpty(cid))
             {
                 var celebrity = await this._doubanApi.GetCelebrityAsync(cid, cancellationToken).ConfigureAwait(false);
-                if (celebrity != null)
+                if (celebrity != null && !string.IsNullOrEmpty(celebrity.Img))
                 {
                     list.Add(new RemoteImageInfo
                     {
@@ -56,10 +58,10 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                 }
 
                 var photos = await this._doubanApi.GetCelebrityPhotosAsync(cid, cancellationToken).ConfigureAwait(false);
-                photos.ForEach(x =>
+                photos?.ForEach(x =>
                 {
                     // 过滤不是竖图
-                    if (x.Width < 400 || x.Height < x.Width * 1.3)
+                    if (x == null || string.IsNullOrEmpty(x.Raw) || x.Width < 400 || x.Height < x.Width * 1.3)
                     {
                         return;
                     }
@@ -76,11 +78,65 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                 });
             }
 
+            var tmdbId = item.GetProviderId(MetadataProviders.Tmdb);
+            if (TryParsePositiveInt(tmdbId, out var tmdbIdValue))
+            {
+                var person = await this._tmdbApi.GetPersonAsync(tmdbIdValue, cancellationToken).ConfigureAwait(false);
+                var preferredLanguage = item.GetPreferredMetadataLanguage();
+                if (person != null && !string.IsNullOrWhiteSpace(person.ProfilePath))
+                {
+                    AddImage(list, this.Name, this._tmdbApi.GetProfileUrl(person.ProfilePath), preferredLanguage);
+                }
+
+                if (person?.Images?.Profiles != null)
+                {
+                    foreach (var image in person.Images.Profiles)
+                    {
+                        if (string.IsNullOrWhiteSpace(image.FilePath))
+                        {
+                            continue;
+                        }
+
+                        AddImage(
+                            list,
+                            this.Name,
+                            this._tmdbApi.GetProfileUrl(image.FilePath),
+                            this.AdjustImageLanguage(image.Iso_639_1, preferredLanguage),
+                            image.Width,
+                            image.Height);
+                    }
+                }
+            }
+
             if (list.Count == 0)
             {
                 this.Log($"Got images failed because the images of \"{item.Name}\" is empty!");
             }
             return list;
+        }
+
+        private static void AddImage(
+            IList<RemoteImageInfo> list,
+            string providerName,
+            string? url,
+            string? language,
+            int width = 0,
+            int height = 0)
+        {
+            if (string.IsNullOrEmpty(url) || list.Any(x => string.Equals(x.Url, url, StringComparison.Ordinal)))
+            {
+                return;
+            }
+
+            list.Add(new RemoteImageInfo
+            {
+                ProviderName = providerName,
+                Url = url,
+                Type = ImageType.Primary,
+                Language = language,
+                Width = width,
+                Height = height,
+            });
         }
 
     }

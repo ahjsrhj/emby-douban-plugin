@@ -10,13 +10,13 @@
 
 | 项 | 要求 |
 | --- | --- |
-| Emby | **4.10.x**（targetAbi 4.10.0.0；4.9 亦可运行） |
+| Emby | **4.9.x / 4.10.x**（编译依赖 4.9.1.90；manifest targetAbi 4.9.0.0） |
 | 运行时 | Emby 4.10 自带 .NET 8；4.9 为 .NET 6 |
-| 构建 | .NET SDK 6.0+（`LangVersion` 设为 10.0，SDK 6 即可编译） |
+| 构建 | .NET SDK 10.0+（目标框架 `net6.0`，与 Emby 4.9 运行时匹配） |
 
 ## 安装
 
-1. 下载 `emby-douban-plugin_1.0.0.zip`；
+1. 下载 `emby-douban-plugin_1.0.1.zip`（或 Release 中同名 DLL）；
 2. 解压到 Emby 的插件目录 `<emby 数据目录>/plugins/`，得到 `plugins/Emby.Plugin.DoubanPlugin.dll`；
 3. 重启 Emby；
 4. 进入 `控制台 -> 插件`，确认 **豆瓣元数据插件** 为 **Active** 状态。
@@ -34,11 +34,12 @@
 
 | 配置项 | 说明 |
 | --- | --- |
-| 豆瓣网站 Cookie | 未登录时豆瓣只返回有限信息，且更容易触发风控。配置页提供「检查登录状态」按钮 |
+| 豆瓣网站 Cookie | 未登录时豆瓣只返回有限信息，且更容易触发风控；可通过配置页扫码或手工填写 |
 | 开启防封禁 | 开启后优先走 suggest 接口，减少对搜索页的访问，降低被封 IP 概率 |
 | 海报使用大图 | 竖版海报使用豆瓣原图，清晰度更高但体积更大 |
 | 豆瓣图片代理地址 | **部署在反代 / 容器 / 远程访问时必填**，填 Emby 对外可访问的地址（如 `https://emby.example.com`），否则图片与头像无法显示 |
-| 启用 TMDB 相关项 | TMDB 用于补全剧集信息、分级、系列（合集）与部分图片，需要填写 TMDB API Key |
+| TMDB API Key | 必填后才会启用 TMDB 补全；留空时安全跳过 TMDB，不影响豆瓣主流程 |
+| OMDb API Key | 可选，用于修正旧 IMDb ID；留空时跳过 OMDb |
 
 ### 关于图片代理地址
 
@@ -73,7 +74,7 @@ Emby 4.10 的前端会**缓存加载失败的配置页视图**。如果升级插
 | 影片 `CollectionName` 字段 | 支持 | 不支持 | Emby 无此字段，自动建组改按 TMDB 合集 ID（`TmdbCollection`）分组 |
 | `HomePageUrl` 字段 | 支持 | 不支持 | Emby 无此字段，豆瓣外链改由 `IExternalId.UrlFormatString` 生成 |
 | 图片代理自动取 Host | 支持 | 不支持 | 需手工配置「豆瓣图片代理地址」 |
-| 配置热更新 Cookie | 支持 | 不支持 | Emby 的 `BasePlugin` 无 `ConfigurationChanged` 事件，改 Cookie 后需重启 Emby |
+| 配置热更新 | 支持 | 扫码/导入后立即生效 | 配置页手工修改可保存；扫码与导入会立即刷新 Cookie，TMDB 连接配置会按指纹重建客户端 |
 
 ## 构建
 
@@ -83,8 +84,6 @@ dotnet build Emby.Plugin.DoubanPlugin/Emby.Plugin.DoubanPlugin.csproj -c Release
 
 产物：`Emby.Plugin.DoubanPlugin/bin/Release/net6.0/Emby.Plugin.DoubanPlugin.dll`（已合并 TMDbLib / AngleSharp / RateLimiter / AnitomySharp / Newtonsoft.Json）。
 
-> 注意：共享源码目录 `Jellyfin.Plugin.MetaShark/` 的工程目标是 `net9.0`，
-> 用 .NET 6 SDK 构建整个解决方案会失败；只构建 Emby 工程即可。
 
 ## 免责声明
 
@@ -117,9 +116,10 @@ dotnet build Emby.Plugin.DoubanPlugin/Emby.Plugin.DoubanPlugin.csproj -c Release
 > 请按 `Ctrl+F5` 强制刷新页面（或新开标签页）以重建视图。
 > ### 配置页说明
 >
-> 配置页分为「豆瓣」与「TMDB」两个页签：
+> 配置页分为「豆瓣」「TMDB」「配置备份」三个页签：
 >
 > - **豆瓣**：扫码登录、Cookie（默认掩码，可点「显示」查看）、登录状态徽标，以及防封禁/大图/图片代理地址等抓取选项；
-> - **TMDB**：TMDB 总开关、搜索、自动匹配、背景图/商标/分级/合集等启用项，以及 API Key、主机地址与代理设置。
+> - **TMDB**：TMDB 总开关、搜索、自动匹配、背景图/商标/分级/合集等启用项，以及 TMDB/OMDb API Key、主机地址与代理设置；
+> - **配置备份**：导出/导入完整配置（包含敏感凭据，导出前会二次确认）。
 >
 > 扫描到 TMDB 收藏后若需要单集剧照与合集，请打开「启用 TMDB 元数据」并填写 API Key。

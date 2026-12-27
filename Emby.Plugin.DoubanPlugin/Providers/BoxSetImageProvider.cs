@@ -18,6 +18,7 @@ using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
+using TMDbLib.Objects.General;
 
 namespace Emby.Plugin.DoubanPlugin.Providers
 {
@@ -45,17 +46,16 @@ namespace Emby.Plugin.DoubanPlugin.Providers
         new[]
         {
             ImageType.Primary,
-            ImageType.Backdrop,
-            ImageType.Thumb
+            ImageType.Backdrop
         };
 
         /// <inheritdoc />
         public async Task<IEnumerable<RemoteImageInfo>> GetImages(BaseItem item, LibraryOptions libraryOptions, CancellationToken cancellationToken)
         {
-            var tmdbId = Convert.ToInt32(item.GetProviderId(MetadataProviders.Tmdb), CultureInfo.InvariantCulture);
+            var hasTmdbId = TryParsePositiveInt(item.GetProviderId(MetadataProviders.Tmdb), out var tmdbId);
             this.Log($"GetBoxSetImages of [name]: {item.Name} [tmdbId]: {tmdbId}");
 
-            if (tmdbId <= 0)
+            if (!hasTmdbId)
             {
                 return Enumerable.Empty<RemoteImageInfo>();
             }
@@ -70,8 +70,8 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                 return Enumerable.Empty<RemoteImageInfo>();
             }
 
-            var posters = collection.Images.Posters;
-            var backdrops = collection.Images.Backdrops;
+            var posters = collection.Images.Posters ?? new List<ImageData>();
+            var backdrops = collection.Images.Backdrops ?? new List<ImageData>();
             var remoteImages = new List<RemoteImageInfo>(posters.Count + backdrops.Count);
             remoteImages.AddRange(posters.Select(x => new RemoteImageInfo {
                     ProviderName = this.Name,

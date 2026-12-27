@@ -25,6 +25,7 @@ namespace Emby.Plugin.DoubanPlugin.Api
     {
         public const string HTTP_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/93.0.4577.63 Safari/537.36 Edg/93.0.961.44";
         public const string HTTP_REFERER = "https://www.douban.com/";
+        private const string LoginInfoCacheKey = "douban_login_info";
         private readonly ILogger<DoubanApi> _logger;
         private HttpClient httpClient;
         private CookieContainer _cookieContainer;
@@ -60,8 +61,8 @@ namespace Emby.Plugin.DoubanPlugin.Api
         Regex regPhotoId = new Regex(@"/photo/(\d+?)/", RegexOptions.Compiled);
         Regex regLoginName = new Regex(@"<div[^>]*?db-usr-profile[^>]*?>[\w\W]*?<h1>([^>]*?)<", RegexOptions.Compiled);
 
-        // 默认200毫秒请求1次
-        private TimeLimiter _defaultTimeConstraint = TimeLimiter.GetFromMaxCountByInterval(1, TimeSpan.FromMilliseconds(200));
+        // 默认500毫秒请求1次，降低未开启严格防封禁模式时的风险
+        private TimeLimiter _defaultTimeConstraint = TimeLimiter.GetFromMaxCountByInterval(1, TimeSpan.FromMilliseconds(500));
         // 未登录最多1分钟10次请求，不然5分钟后会被封ip
         private TimeLimiter _guestTimeConstraint = TimeLimiter.Compose(new CountByIntervalAwaitableConstraint(10, TimeSpan.FromMinutes(1)), new CountByIntervalAwaitableConstraint(1, TimeSpan.FromMilliseconds(5000)));
         // 登录后最多1分钟20次请求，不然会触发机器人检验
@@ -144,6 +145,7 @@ namespace Emby.Plugin.DoubanPlugin.Api
         public void RefreshCookie()
         {
             this.LoadLoadDoubanCookie();
+            this._memoryCache.Remove(LoginInfoCacheKey);
         }
 
         internal static IReadOnlyList<Cookie> ParseConfiguredCookies(string? cookieString)
@@ -203,11 +205,9 @@ namespace Emby.Plugin.DoubanPlugin.Api
                 return searchResult;
             }
 
-            await LimitRequestFrequently();
-
             var encodedKeyword = HttpUtility.UrlEncode(keyword);
             var url = $"https://www.douban.com/search?cat=1002&q={encodedKeyword}";
-            var response = await httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
+            using var response = await SendGetAsync(url, cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 this._logger.LogWarning("douban搜索请求失败. keyword: {0} statusCode: {1}", keyword, response.StatusCode);
@@ -296,7 +296,7 @@ namespace Emby.Plugin.DoubanPlugin.Api
                     requestMessage.Headers.Add("Origin", "https://www.douban.com");
                     requestMessage.Headers.Add("Referer", "https://www.douban.com/");
 
-                    var response = await httpClient.SendAsync(requestMessage, cancellationToken).ConfigureAwait(false);
+                    using var response = await httpClient.SendAsync(requestMessage, cancellationToken).ConfigureAwait(false);
                     if (!response.IsSuccessStatusCode)
                     {
                         this._logger.LogWarning("douban suggest请求失败. keyword: {0} statusCode: {1}", keyword, response.StatusCode);
@@ -347,10 +347,8 @@ namespace Emby.Plugin.DoubanPlugin.Api
                 return movie;
             }
 
-            await LimitRequestFrequently();
-
             var url = $"https://movie.douban.com/subject/{sid}/";
-            var response = await httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
+            using var response = await SendGetAsync(url, cancellationToken).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
 
             movie = new DoubanSubject();
@@ -450,11 +448,9 @@ namespace Emby.Plugin.DoubanPlugin.Api
                 return celebrities;
             }
 
-            await LimitRequestFrequently();
-
             var list = new List<DoubanCelebrity>();
             var url = $"https://movie.douban.com/subject/{sid}/celebrities";
-            var response = await httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
+            using var response = await SendGetAsync(url, cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 return new List<DoubanCelebrity>();
@@ -536,7 +532,7 @@ namespace Emby.Plugin.DoubanPlugin.Api
             }
 
             var url = $"https://www.douban.com/personage/{id}/";
-            var response = await httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
+            using var response = await SendGetAsync(url, cancellationToken).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
 
             celebrity = new DoubanCelebrity();
@@ -621,13 +617,14 @@ namespace Emby.Plugin.DoubanPlugin.Api
             }
 
             var url = $"https://movie.douban.com/celebrity/{id}/";
+            await LimitRequestFrequently();
             var handler = new HttpClientHandler()
             {
                 AllowAutoRedirect = false
             };
             using (var noRedirectClient = new HttpClient(handler))
             {
-                var resp = await noRedirectClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
+                using var resp = await noRedirectClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
                 if (resp.Headers.TryGetValues("Location", out var values))
                 {
                     var location = values.First();
@@ -658,8 +655,6 @@ namespace Emby.Plugin.DoubanPlugin.Api
                 return photos;
             }
 
-            await LimitRequestFrequently();
-
             try
             {
                 // 兼容旧版 ID 处理
@@ -670,7 +665,7 @@ namespace Emby.Plugin.DoubanPlugin.Api
                 }
                 
                 var url = $"https://www.douban.com/personage/{cid}/photos/";
-                var response = await httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
+                using var response = await SendGetAsync(url, cancellationToken).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                 {
                     return list;
@@ -768,7 +763,7 @@ namespace Emby.Plugin.DoubanPlugin.Api
 
             keyword = HttpUtility.UrlEncode(keyword);
             var url = $"https://movie.douban.com/celebrities/search?search_text={keyword}";
-            var response = await httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
+            using var response = await SendGetAsync(url, cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 return list;
@@ -816,12 +811,10 @@ namespace Emby.Plugin.DoubanPlugin.Api
                 return photos;
             }
 
-            await LimitRequestFrequently();
-
             try
             {
                 var url = $"https://movie.douban.com/subject/{sid}/photos?type=W&start=0&sortby=size&size=a&subtype=a";
-                var response = await httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
+                using var response = await SendGetAsync(url, cancellationToken).ConfigureAwait(false);
                 if (!response.IsSuccessStatusCode)
                 {
                     return list;
@@ -838,6 +831,11 @@ namespace Emby.Plugin.DoubanPlugin.Api
                     var id = node.GetAttribute("data-id") ?? string.Empty;
                     var imgUrl = node.QuerySelector("img")?.GetAttribute("src") ?? string.Empty;
                     var imgHost = regImgHost.FirstMatchGroup(imgUrl, "img2");
+                    if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(imgHost))
+                    {
+                        continue;
+                    }
+
                     var small = $"https://{imgHost}.doubanio.com/view/photo/s/public/p{id}.jpg";
                     var medium = $"https://{imgHost}.doubanio.com/view/photo/m/public/p{id}.jpg";
                     var large = $"https://{imgHost}.doubanio.com/view/photo/l/public/p{id}.jpg";
@@ -882,16 +880,22 @@ namespace Emby.Plugin.DoubanPlugin.Api
 
         public async Task<DoubanLoginInfo> GetLoginInfoAsync(CancellationToken cancellationToken)
         {
+            if (_memoryCache.TryGetValue<DoubanLoginInfo>(LoginInfoCacheKey, out var cached) && cached != null)
+            {
+                return cached;
+            }
+
             var loginInfo = new DoubanLoginInfo();
             try
             {
                 var url = "https://www.douban.com/mine/";
-                var response = await httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
+                using var response = await SendGetAsync(url, cancellationToken).ConfigureAwait(false);
                 var requestUrl = response.RequestMessage?.RequestUri?.ToString();
                 var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
                 var loginName = this.Match(body, regLoginName).Trim();
                 loginInfo.Name = loginName;
                 loginInfo.IsLogined = IsLogined(requestUrl, loginName);
+                _memoryCache.Set(LoginInfoCacheKey, loginInfo, TimeSpan.FromSeconds(30));
             }
             catch (Exception ex)
             {
@@ -940,6 +944,12 @@ namespace Emby.Plugin.DoubanPlugin.Api
             {
                 await this._defaultTimeConstraint;
             }
+        }
+
+        private async Task<HttpResponseMessage> SendGetAsync(string url, CancellationToken cancellationToken)
+        {
+            await LimitRequestFrequently().ConfigureAwait(false);
+            return await httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
         }
 
         internal string GetTitle(string body)

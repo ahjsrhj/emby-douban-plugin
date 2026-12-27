@@ -115,7 +115,7 @@ namespace Emby.Plugin.DoubanPlugin.Providers
 
 
                 // 豆瓣找不到季数据，尝试获取tmdb的季数据
-                if (string.IsNullOrEmpty(seasonSid) && !string.IsNullOrWhiteSpace(seriesTmdbId) && seasonNumber.HasValue && seasonNumber >= 0)
+                if (!string.IsNullOrWhiteSpace(seriesTmdbId) && seasonNumber.HasValue && seasonNumber >= 0)
                 {
                     var tmdbResult = await this.GetMetadataByTmdb(info, seriesTmdbId, seasonNumber.Value, cancellationToken).ConfigureAwait(false);
                     if (tmdbResult != null)
@@ -207,13 +207,13 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                 return result;
             }
 
-            if (seasonNumber is null or 0)
+            if (seasonNumber is null)
             {
                 return result;
             }
 
             var seasonResult = await this._tmdbApi
-                .GetSeasonAsync(seriesTmdbId.ToInt(), seasonNumber ?? 0, info.MetadataLanguage, info.MetadataLanguage, cancellationToken)
+                .GetSeasonAsync(seriesTmdbId.ToInt(), seasonNumber.Value, info.MetadataLanguage, info.MetadataLanguage, cancellationToken)
                 .ConfigureAwait(false);
             if (seasonResult == null)
             {

@@ -40,21 +40,20 @@ namespace Emby.Plugin.DoubanPlugin.Core
             {
                 try
                 {
-                    if (Migrate())
+                    if (Migrate(out var libraryDataAvailable) || libraryDataAvailable)
                     {
                         return;
                     }
-
-                    return;
                 }
                 catch (Exception ex)
                 {
                     _logger.LogWarning("迁移媒体库配置失败（第 {0} 次）：{1}", attempt, ex.Message);
 
-                    if (attempt < 3)
-                    {
-                        Thread.Sleep(2000);
-                    }
+                }
+
+                if (attempt < 3)
+                {
+                    Thread.Sleep(2000);
                 }
             }
         }
@@ -69,13 +68,20 @@ namespace Emby.Plugin.DoubanPlugin.Core
         /// 执行迁移。
         /// </summary>
         /// <returns>是否有媒体库配置被改写。</returns>
-        private bool Migrate()
+        private bool Migrate(out bool libraryDataAvailable)
         {
             var legacy = Plugin.LegacyPluginName;
             var current = Plugin.PluginName;
             var changed = false;
+            var folders = _libraryManager.GetVirtualFolders();
+            libraryDataAvailable = folders != null && folders.Count > 0;
 
-            foreach (var folder in _libraryManager.GetVirtualFolders())
+            if (folders == null)
+            {
+                return changed;
+            }
+
+            foreach (var folder in folders)
             {
                 var options = folder.LibraryOptions;
                 if (options?.TypeOptions == null)

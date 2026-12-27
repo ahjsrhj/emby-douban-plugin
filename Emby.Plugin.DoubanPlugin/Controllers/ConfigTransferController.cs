@@ -56,6 +56,9 @@ namespace Emby.Plugin.DoubanPlugin.Controllers
         /// <summary>TMDB API Key。</summary>
         public string TmdbApiKey { get; set; } = string.Empty;
 
+        /// <summary>OMDb API Key。</summary>
+        public string OmdbApiKey { get; set; } = string.Empty;
+
         /// <summary>TMDB 主机地址。</summary>
         public string TmdbHost { get; set; } = string.Empty;
 
@@ -115,33 +118,33 @@ namespace Emby.Plugin.DoubanPlugin.Controllers
                 return new ConfigImportResult { Success = false, Message = "导入内容为空" };
             }
 
-            var plugin = Plugin.Instance;
-            if (plugin == null)
+            var updated = Plugin.TryUpdateConfiguration(configuration =>
             {
-                return new ConfigImportResult { Success = false, Message = "插件未初始化" };
+                configuration.DoubanCookies = request.DoubanCookies?.Trim() ?? string.Empty;
+                configuration.EnableDoubanAvoidRiskControl = request.EnableDoubanAvoidRiskControl;
+                configuration.EnableDoubanLargePoster = request.EnableDoubanLargePoster;
+                configuration.EnableDoubanBackdropRaw = request.EnableDoubanBackdropRaw;
+                configuration.DoubanImageProxyBaseUrl = request.DoubanImageProxyBaseUrl?.Trim() ?? string.Empty;
+                configuration.EnableTmdb = request.EnableTmdb;
+                configuration.EnableTmdbSearch = request.EnableTmdbSearch;
+                configuration.EnableTmdbMatch = request.EnableTmdbMatch;
+                configuration.EnableTmdbBackdrop = request.EnableTmdbBackdrop;
+                configuration.EnableTmdbLogo = request.EnableTmdbLogo;
+                configuration.EnableTmdbOfficialRating = request.EnableTmdbOfficialRating;
+                configuration.EnableTmdbAdult = request.EnableTmdbAdult;
+                configuration.EnableTmdbCollection = request.EnableTmdbCollection;
+                configuration.TmdbApiKey = request.TmdbApiKey?.Trim() ?? string.Empty;
+                configuration.OmdbApiKey = request.OmdbApiKey?.Trim() ?? string.Empty;
+                configuration.TmdbHost = request.TmdbHost?.Trim() ?? string.Empty;
+                configuration.TmdbProxyType = request.TmdbProxyType?.Trim() ?? string.Empty;
+                configuration.TmdbProxyHost = request.TmdbProxyHost?.Trim() ?? string.Empty;
+                configuration.TmdbProxyPort = request.TmdbProxyPort?.Trim() ?? string.Empty;
+            }, out var error);
+
+            if (!updated)
+            {
+                return new ConfigImportResult { Success = false, Message = error };
             }
-
-            var configuration = plugin.Configuration;
-            configuration.DoubanCookies = request.DoubanCookies ?? string.Empty;
-            configuration.EnableDoubanAvoidRiskControl = request.EnableDoubanAvoidRiskControl;
-            configuration.EnableDoubanLargePoster = request.EnableDoubanLargePoster;
-            configuration.EnableDoubanBackdropRaw = request.EnableDoubanBackdropRaw;
-            configuration.DoubanImageProxyBaseUrl = request.DoubanImageProxyBaseUrl ?? string.Empty;
-            configuration.EnableTmdb = request.EnableTmdb;
-            configuration.EnableTmdbSearch = request.EnableTmdbSearch;
-            configuration.EnableTmdbMatch = request.EnableTmdbMatch;
-            configuration.EnableTmdbBackdrop = request.EnableTmdbBackdrop;
-            configuration.EnableTmdbLogo = request.EnableTmdbLogo;
-            configuration.EnableTmdbOfficialRating = request.EnableTmdbOfficialRating;
-            configuration.EnableTmdbAdult = request.EnableTmdbAdult;
-            configuration.EnableTmdbCollection = request.EnableTmdbCollection;
-            configuration.TmdbApiKey = request.TmdbApiKey ?? string.Empty;
-            configuration.TmdbHost = request.TmdbHost ?? string.Empty;
-            configuration.TmdbProxyType = request.TmdbProxyType ?? string.Empty;
-            configuration.TmdbProxyHost = request.TmdbProxyHost ?? string.Empty;
-            configuration.TmdbProxyPort = request.TmdbProxyPort ?? string.Empty;
-
-            plugin.UpdateConfiguration(configuration);
 
             // 让抓取层立即使用新的 Cookie，无需重启 Emby
             DoubanPluginApiProvider.GetDouban(_loggerFactory).RefreshCookie();

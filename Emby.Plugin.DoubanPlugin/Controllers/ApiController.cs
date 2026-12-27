@@ -1,7 +1,9 @@
 using System;
 using ILogManager = MediaBrowser.Model.Logging.ILogManager;
 using System.Collections.Generic;
+using System.IO;
 using System.Threading;
+using System.Threading.Tasks;
 using Emby.Plugin.DoubanPlugin.Api;
 using Emby.Plugin.DoubanPlugin.Core;
 using Emby.Plugin.DoubanPlugin.Model;
@@ -39,6 +41,9 @@ namespace Emby.Plugin.DoubanPlugin.Controllers
     [Unauthenticated]
     public class ImageService : IService, IRequiresRequest
     {
+        private const long MaxImageBytes = 20 * 1024 * 1024;
+        private static readonly SemaphoreSlim ConcurrencyGate = new(16, 16);
+
         private readonly IHttpResultFactory _resultFactory;
         private readonly IHttpClient _httpClient;
 
@@ -61,7 +66,7 @@ namespace Emby.Plugin.DoubanPlugin.Controllers
         /// </summary>
         /// <param name="request">请求参数。</param>
         /// <returns>图片响应。</returns>
-        public object Get(GetImageInfo request)
+        public async Task<object> Get(GetImageInfo request)
         {
             var url = request?.url;
             if (string.IsNullOrEmpty(url))
@@ -75,23 +80,80 @@ namespace Emby.Plugin.DoubanPlugin.Controllers
                 throw new ResourceNotFoundException();
             }
 
-            var options = new HttpRequestOptions
+            var cancellationToken = Request?.CancellationToken ?? CancellationToken.None;
+            await ConcurrencyGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                Url = url,
-                UserAgent = DoubanApi.HTTP_USER_AGENT,
-                Referer = DoubanApi.HTTP_REFERER,
-                ThrowOnErrorResponse = false
-            };
+                var options = new HttpRequestOptions
+                {
+                    Url = url,
+                    UserAgent = DoubanApi.HTTP_USER_AGENT,
+                    Referer = DoubanApi.HTTP_REFERER,
+                    CancellationToken = cancellationToken,
+                    TimeoutMs = 15000,
+                    ThrowOnErrorResponse = false
+                };
 
-            var response = _httpClient.GetResponse(options).GetAwaiter().GetResult();
+                var response = await _httpClient.GetResponse(options).ConfigureAwait(false);
+                if ((int)response.StatusCode < 200 || (int)response.StatusCode >= 300)
+                {
+                    response.Content?.Dispose();
+                    throw new ResourceNotFoundException();
+                }
 
-            // 只回传图片类型，避免把任意响应体原样透传给请求方
-            if (!IsImageContentType(response.ContentType))
-            {
-                throw new ResourceNotFoundException();
+                // 不信任自动重定向后的最终地址，必须仍落在受控的豆瓣图床内
+                if (!IsAllowedDoubanImageUrl(response.ResponseUrl ?? url)
+                    || !IsImageContentType(response.ContentType))
+                {
+                    response.Content?.Dispose();
+                    throw new ResourceNotFoundException();
+                }
+
+                if (response.ContentLength.HasValue && response.ContentLength.Value > MaxImageBytes)
+                {
+                    response.Content?.Dispose();
+                    throw new ResourceNotFoundException();
+                }
+
+                using var source = response.Content;
+                if (source == null)
+                {
+                    throw new ResourceNotFoundException();
+                }
+
+                var buffer = new MemoryStream();
+                try
+                {
+                    var copyBuffer = new byte[81920];
+                    int read;
+                    while ((read = await source.ReadAsync(copyBuffer.AsMemory(0, copyBuffer.Length), cancellationToken).ConfigureAwait(false)) > 0)
+                    {
+                        if (buffer.Length + read > MaxImageBytes)
+                        {
+                            throw new ResourceNotFoundException();
+                        }
+
+                        buffer.Write(copyBuffer, 0, read);
+                    }
+
+                    if (buffer.Length == 0)
+                    {
+                        throw new ResourceNotFoundException();
+                    }
+
+                    buffer.Position = 0;
+                    return _resultFactory.GetResult(Request, buffer, response.ContentType, new Dictionary<string, string>());
+                }
+                catch
+                {
+                    buffer.Dispose();
+                    throw;
+                }
             }
-
-            return _resultFactory.GetResult(Request, response.Content, response.ContentType, new Dictionary<string, string>());
+            finally
+            {
+                ConcurrencyGate.Release();
+            }
         }
 
         /// <summary>
@@ -108,6 +170,13 @@ namespace Emby.Plugin.DoubanPlugin.Controllers
 
             if (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
                 && !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (!string.IsNullOrEmpty(uri.UserInfo)
+                || (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) && uri.Port != 80)
+                || (string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) && uri.Port != 443))
             {
                 return false;
             }
@@ -132,10 +201,14 @@ namespace Emby.Plugin.DoubanPlugin.Controllers
     /// <summary>
     /// 检查豆瓣 cookie 是否失效。
     /// </summary>
-    [Unauthenticated]
-    public class DoubanCheckLoginService : IService
+    public class DoubanCheckLoginService : IService, IRequiresRequest
     {
         private readonly DoubanApi _doubanApi;
+
+        /// <summary>
+        /// Gets or sets the request context.
+        /// </summary>
+        public IRequest Request { get; set; }
 
         /// <summary>
         /// Initializes a new instance of the <see cref="DoubanCheckLoginService"/> class.
@@ -150,9 +223,11 @@ namespace Emby.Plugin.DoubanPlugin.Controllers
         /// </summary>
         /// <param name="request">请求参数。</param>
         /// <returns>登录状态。</returns>
-        public object Get(DoubanCheckLoginRequest request)
+        public async Task<object> Get(DoubanCheckLoginRequest request)
         {
-            var loginInfo = _doubanApi.GetLoginInfoAsync(CancellationToken.None).GetAwaiter().GetResult();
+            var loginInfo = await _doubanApi
+                .GetLoginInfoAsync(Request?.CancellationToken ?? CancellationToken.None)
+                .ConfigureAwait(false);
             return new ApiResult(loginInfo.IsLogined ? 1 : 0, loginInfo.Name);
         }
     }

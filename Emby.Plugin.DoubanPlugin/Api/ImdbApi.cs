@@ -47,7 +47,7 @@ namespace Emby.Plugin.DoubanPlugin.Api
             try
             {
                 var url = $"https://www.imdb.com/title/{id}/";
-                var resp = await this.httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
+                using var resp = await this.httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
                 if (resp.Headers.TryGetValues("Location", out var values))
                 {
                     var location = values.First();
@@ -85,7 +85,7 @@ namespace Emby.Plugin.DoubanPlugin.Api
             try
             {
                 var url = $"https://www.imdb.com/name/{id}/";
-                var resp = await this.httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
+                using var resp = await this.httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
                 if (resp.Headers.TryGetValues("Location", out var values))
                 {
                     var location = values.First();
@@ -118,6 +118,7 @@ namespace Emby.Plugin.DoubanPlugin.Api
             if (disposing)
             {
                 _memoryCache.Dispose();
+                httpClient.Dispose();
             }
         }
 

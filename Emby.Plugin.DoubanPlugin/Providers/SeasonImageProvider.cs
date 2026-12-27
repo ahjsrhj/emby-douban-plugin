@@ -45,6 +45,11 @@ namespace Emby.Plugin.DoubanPlugin.Providers
             this.Log($"GetSeasonImages for item: {item.Name} number: {item.IndexNumber}");
             var season = (Season)item;
             var series = season.Series;
+            if (series == null)
+            {
+                return Enumerable.Empty<RemoteImageInfo>();
+            }
+
             var metaSource = series.GetMetaSource(Plugin.ProviderId);
 
             // get image from douban
@@ -71,8 +76,8 @@ namespace Emby.Plugin.DoubanPlugin.Providers
 
 
             // get image form TMDB
-            var seriesTmdbId = Convert.ToInt32(series?.GetProviderId(MetadataProviders.Tmdb), CultureInfo.InvariantCulture);
-            if (seriesTmdbId <= 0 || season?.IndexNumber == null)
+            if (!TryParsePositiveInt(series.GetProviderId(MetadataProviders.Tmdb), out var seriesTmdbId)
+                || season?.IndexNumber == null)
             {
                 return Enumerable.Empty<RemoteImageInfo>();
             }

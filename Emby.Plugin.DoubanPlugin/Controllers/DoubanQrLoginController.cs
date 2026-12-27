@@ -34,6 +34,18 @@ namespace Emby.Plugin.DoubanPlugin.Controllers
     }
 
     /// <summary>
+    /// 取消扫码登录会话的请求。
+    /// </summary>
+    [Route("/emby/Plugins/DoubanPlugin/DoubanQrLoginCancel", "POST")]
+    public class DoubanQrLoginCancelRequest
+    {
+        /// <summary>
+        /// 会话标识。
+        /// </summary>
+        public string SessionId { get; set; } = string.Empty;
+    }
+
+    /// <summary>
     /// 获取二维码图片的请求。
     /// </summary>
     [Route("/emby/Plugins/DoubanPlugin/DoubanQrImage", "GET")]
@@ -56,7 +68,7 @@ namespace Emby.Plugin.DoubanPlugin.Controllers
         public string SessionId { get; set; } = string.Empty;
 
         /// <summary>
-        /// 获取或设置状态：pending / scan / success / expired。
+        /// 获取或设置状态：pending / scan / success / expired / cancelled。
         /// </summary>
         public string State { get; set; } = "pending";
 
@@ -80,8 +92,11 @@ namespace Emby.Plugin.DoubanPlugin.Controllers
     /// </remarks>
     public class DoubanQrLoginService : IService, IRequiresRequest
     {
+        private const int MaxConcurrentSessions = 32;
         private static readonly ConcurrentDictionary<string, DoubanQrLoginSession> Sessions
             = new ConcurrentDictionary<string, DoubanQrLoginSession>();
+        private static readonly Timer CleanupTimer
+            = new Timer(_ => CleanupExpiredSessionsSafely(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
 
         private readonly MediaBrowser.Model.Logging.ILogger _logger;
         private readonly Microsoft.Extensions.Logging.ILoggerFactory _loggerFactory;
@@ -109,7 +124,18 @@ namespace Emby.Plugin.DoubanPlugin.Controllers
         /// <returns>存在时返回 true。</returns>
         internal static bool TryGetSession(string sessionId, out DoubanQrLoginSession? session)
         {
-            return Sessions.TryGetValue(sessionId, out session);
+            if (Sessions.TryGetValue(sessionId, out session) && session != null)
+            {
+                if (!session.IsExpired)
+                {
+                    return true;
+                }
+
+                RemoveSession(sessionId);
+                session = null;
+            }
+
+            return false;
         }
 
         /// <summary>
@@ -119,17 +145,33 @@ namespace Emby.Plugin.DoubanPlugin.Controllers
         /// <returns>会话信息。</returns>
         public async Task<object> Get(DoubanQrLoginRequest request)
         {
+            CleanupExpiredSessions();
+            if (Sessions.Count >= MaxConcurrentSessions)
+            {
+                return new DoubanQrLoginResult
+                {
+                    State = "expired",
+                    Message = "扫码登录会话过多，请稍后重试"
+                };
+            }
+
+            var cancellationToken = Request?.CancellationToken ?? CancellationToken.None;
             var session = new DoubanQrLoginSession();
             try
             {
-                if (!await session.CreateAsync(CancellationToken.None).ConfigureAwait(false))
+                if (!await session.CreateAsync(cancellationToken).ConfigureAwait(false))
                 {
                     session.Dispose();
                     return new DoubanQrLoginResult { State = "expired", Message = "获取豆瓣登录二维码失败，请稍后重试" };
                 }
 
                 var sessionId = Guid.NewGuid().ToString("N");
-                Sessions[sessionId] = session;
+                if (!Sessions.TryAdd(sessionId, session))
+                {
+                    session.Dispose();
+                    return new DoubanQrLoginResult { State = "expired", Message = "创建扫码登录会话失败，请重试" };
+                }
+
                 _logger.Info("Created douban qr login session " + sessionId);
 
                 return new DoubanQrLoginResult
@@ -154,6 +196,7 @@ namespace Emby.Plugin.DoubanPlugin.Controllers
         /// <returns>登录状态。</returns>
         public async Task<object> Get(DoubanQrLoginStatusRequest request)
         {
+            CleanupExpiredSessions();
             if (string.IsNullOrEmpty(request?.SessionId) || !TryGetSession(request.SessionId, out var session) || session == null)
             {
                 return new DoubanQrLoginResult { State = "expired", Message = "登录会话已失效，请重新获取二维码" };
@@ -161,9 +204,11 @@ namespace Emby.Plugin.DoubanPlugin.Controllers
 
             try
             {
-                var status = await session.PollAsync(CancellationToken.None).ConfigureAwait(false);
+                var cancellationToken = Request?.CancellationToken ?? CancellationToken.None;
+                var status = await session.PollAsync(cancellationToken).ConfigureAwait(false);
 
-                if (string.Equals(status, "login", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(status, "login", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(status, "success", StringComparison.OrdinalIgnoreCase))
                 {
                     var cookie = session.GetCookieString();
                     if (string.IsNullOrEmpty(cookie))
@@ -171,7 +216,7 @@ namespace Emby.Plugin.DoubanPlugin.Controllers
                         return new DoubanQrLoginResult { SessionId = request.SessionId, State = "scan", Message = "已扫码，等待登录确认" };
                     }
 
-                    var name = SaveCookie(cookie);
+                    var name = await SaveCookieAsync(cookie, cancellationToken).ConfigureAwait(false);
                     RemoveSession(request.SessionId);
                     _logger.Info("Douban qr login succeeded for " + name);
 
@@ -189,13 +234,42 @@ namespace Emby.Plugin.DoubanPlugin.Controllers
                     return new DoubanQrLoginResult { SessionId = request.SessionId, State = "scan", Message = "已扫码，等待在手机上确认" };
                 }
 
+                if (string.Equals(status, "expired", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(status, "cancel", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(status, "cancelled", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(status, "timeout", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(status, "error", StringComparison.OrdinalIgnoreCase))
+                {
+                    RemoveSession(request.SessionId);
+                    return new DoubanQrLoginResult { SessionId = request.SessionId, State = "expired", Message = "登录会话已失效，请重新获取二维码" };
+                }
+
                 return new DoubanQrLoginResult { SessionId = request.SessionId, State = "pending", Message = "等待扫码" };
             }
             catch (Exception ex)
             {
+                RemoveSession(request.SessionId);
                 _logger.ErrorException("Failed to poll douban qr login status", ex);
                 return new DoubanQrLoginResult { SessionId = request.SessionId, State = "expired", Message = "查询登录状态失败：" + ex.Message };
             }
+        }
+
+        /// <summary>
+        /// 显式取消并释放扫码登录会话。
+        /// </summary>
+        public object Post(DoubanQrLoginCancelRequest request)
+        {
+            if (!string.IsNullOrEmpty(request?.SessionId))
+            {
+                RemoveSession(request.SessionId);
+            }
+
+            return new DoubanQrLoginResult
+            {
+                SessionId = request?.SessionId ?? string.Empty,
+                State = "cancelled",
+                Message = "已取消扫码登录"
+            };
         }
 
         /// <summary>
@@ -203,21 +277,21 @@ namespace Emby.Plugin.DoubanPlugin.Controllers
         /// </summary>
         /// <param name="cookie">Cookie 串。</param>
         /// <returns>豆瓣用户名，未知时返回空字符串。</returns>
-        private string SaveCookie(string cookie)
+        private async Task<string> SaveCookieAsync(string cookie, CancellationToken cancellationToken)
         {
-            var plugin = Plugin.Instance;
-            if (plugin != null)
+            if (!Plugin.TryUpdateConfiguration(configuration =>
             {
-                var configuration = plugin.Configuration;
                 configuration.DoubanCookies = cookie;
-                plugin.UpdateConfiguration(configuration);
+            }, out var error))
+            {
+                throw new InvalidOperationException("保存豆瓣 Cookie 失败：" + error);
             }
 
             // 让抓取层立即使用新的 Cookie
             var api = DoubanPluginApiProvider.GetDouban(_loggerFactory);
             api.RefreshCookie();
 
-            var loginInfo = api.GetLoginInfoAsync(CancellationToken.None).GetAwaiter().GetResult();
+            var loginInfo = await api.GetLoginInfoAsync(cancellationToken).ConfigureAwait(false);
             return loginInfo == null ? string.Empty : loginInfo.Name;
         }
 
@@ -226,6 +300,29 @@ namespace Emby.Plugin.DoubanPlugin.Controllers
             if (Sessions.TryRemove(sessionId, out var session))
             {
                 session.Dispose();
+            }
+        }
+
+        private static void CleanupExpiredSessions()
+        {
+            foreach (var pair in Sessions)
+            {
+                if (pair.Value.IsExpired)
+                {
+                    RemoveSession(pair.Key);
+                }
+            }
+        }
+
+        private static void CleanupExpiredSessionsSafely()
+        {
+            try
+            {
+                CleanupExpiredSessions();
+            }
+            catch
+            {
+                // 定时清理不能把异常抛到线程池
             }
         }
     }

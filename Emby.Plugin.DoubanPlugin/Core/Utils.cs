@@ -23,27 +23,54 @@ namespace Emby.Plugin.DoubanPlugin.Core
         {
             if (string.IsNullOrEmpty(str)) return null;
 
-            var chineseNumberMap = new Dictionary<Char, Char>() {
-                {'一', '1'},
-                {'二', '2'},
-                {'三', '3'},
-                {'四', '4'},
-                {'五', '5'},
-                {'六', '6'},
-                {'七', '7'},
-                {'八', '8'},
-                {'九', '9'},
-                {'零', '0'},
-            };
-
-            var numberArr = str.ToCharArray().Select(x => chineseNumberMap.ContainsKey(x) ? chineseNumberMap[x] : x).ToArray();
-            var newNumberStr = new string(numberArr);
-            if (int.TryParse(new string(numberArr), out var number))
+            if (int.TryParse(str, out var directNumber))
             {
-                return number;
+                return directNumber;
             }
 
-            return null;
+            var chineseNumberMap = new Dictionary<char, int>
+            {
+                { '零', 0 },
+                { '一', 1 },
+                { '二', 2 },
+                { '两', 2 },
+                { '三', 3 },
+                { '四', 4 },
+                { '五', 5 },
+                { '六', 6 },
+                { '七', 7 },
+                { '八', 8 },
+                { '九', 9 },
+            };
+
+            var total = 0;
+            var current = 0;
+            foreach (var ch in str)
+            {
+                if (chineseNumberMap.TryGetValue(ch, out var digit))
+                {
+                    current = digit;
+                    continue;
+                }
+
+                var unit = ch switch
+                {
+                    '十' => 10,
+                    '百' => 100,
+                    '千' => 1000,
+                    _ => 0,
+                };
+
+                if (unit == 0)
+                {
+                    return null;
+                }
+
+                total += (current == 0 ? 1 : current) * unit;
+                current = 0;
+            }
+
+            return total + current;
         }
 
         /// <summary>
@@ -51,23 +78,45 @@ namespace Emby.Plugin.DoubanPlugin.Core
         /// </summary>
         public static string? ToChineseNumber(int? number)
         {
-            if (number is null) return null;
+            if (number is null || number < 0) return null;
+            if (number == 0) return "零";
 
-            var chineseNumberMap = new Dictionary<Char, Char>() {
-                {'1','一'},
-                {'2','二'},
-                {'3','三'},
-                {'4','四'},
-                {'5','五'},
-                {'6','六'},
-                {'7','七'},
-                {'8','八'},
-                {'9','九'},
-                {'0','零'},
-            };
+            const string digits = "零一二三四五六七八九";
+            var units = new[] { string.Empty, "十", "百", "千" };
+            var value = number.Value;
+            var parts = new List<string>();
+            var unitPosition = 0;
+            var zeroPending = false;
 
-            var numberArr = $"{number}".ToCharArray().Select(x => chineseNumberMap.ContainsKey(x) ? chineseNumberMap[x] : x).ToArray();
-            return new string(numberArr);
+            while (value > 0)
+            {
+                var digit = value % 10;
+                if (digit == 0)
+                {
+                    if (!zeroPending && parts.Count > 0)
+                    {
+                        zeroPending = true;
+                    }
+                }
+                else
+                {
+                    if (zeroPending)
+                    {
+                        parts.Insert(0, "零");
+                        zeroPending = false;
+                    }
+
+                    var digitText = unitPosition == 1 && digit == 1 && value < 10
+                        ? string.Empty
+                        : digits[digit].ToString();
+                    parts.Insert(0, digitText + units[Math.Min(unitPosition, units.Length - 1)]);
+                }
+
+                value /= 10;
+                unitPosition++;
+            }
+
+            return string.Concat(parts);
         }
     }
 }

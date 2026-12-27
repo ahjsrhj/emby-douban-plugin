@@ -143,9 +143,9 @@ Emby 4.9 没有插件服务注册接口。因此：
 ## 6. 交付物
 
 1. `Emby.Plugin.DoubanPlugin/` 完整 Emby 工程（`dotnet build -c Release` 通过）；
-2. `Emby.Plugin.DoubanPlugin/artifacts/emby-douban-plugin_1.0.0.zip` —— 压缩包内只有 `Emby.Plugin.DoubanPlugin.dll`，可直接解压到 Emby 的 `plugins/` 目录；
-3. `Emby.Plugin.DoubanPlugin/artifacts/manifest.json` —— Emby 插件仓库格式的清单；
-4. `.github/workflows/publish-emby.yaml` —— 打 `v-emby-*` tag 自动构建发布；
+2. `artifacts/emby-douban-plugin_1.0.1.zip` —— 压缩包内只有 `Emby.Plugin.DoubanPlugin.dll`，可直接解压到 Emby 的 `plugins/` 目录；
+3. `manifest.json` —— Jellyfin 仓库格式的元信息；Release 工作流会按实际产物同步生成；
+4. `.github/workflows/publish.yml` —— 打 `v*` tag 自动构建并发布 GitHub Release；
 5. `Emby.Plugin.DoubanPlugin/README.md` —— 安装、配置与差异说明；
 6. 本文档。
 ## 7. Emby 4.10 真机联调结论（本次新增）
@@ -259,10 +259,11 @@ Emby 与 Jellyfin 的前端 API 有两处关键差异，都曾导致配置页功
 
 ### 9.5 配置页 UI
 
-配置页按 Emby 4.10 的 `emby-tabs` 组件重排为两个页签：
+配置页按 Emby 4.9 / 4.10 兼容方式重排为三个页签：
 
 - **豆瓣**：账号（扫码登录 / Cookie 掩码框 / 登录状态徽标）、抓取选项（防封禁、大图、原图、图片代理地址）；
-- **TMDB**：启用项（总开关、搜索、自动匹配、背景图、商标、分级、成人、合集）、连接与代理（API Key、Host、代理类型/主机/端口）。
+- **TMDB**：启用项（总开关、搜索、自动匹配、背景图、商标、分级、成人、合集）、连接与代理（TMDB/OMDb API Key、Host、代理类型/主机/端口）；
+- **配置备份**：导出 / 导入完整配置（含敏感凭据，导出前二次确认）。
 
 Cookie 输入框默认以掩码显示，并附「显示 / 清空」按钮与「已填写 N 项 Cookie」提示；
 登录状态徽标会显示「已登录：用户名」。

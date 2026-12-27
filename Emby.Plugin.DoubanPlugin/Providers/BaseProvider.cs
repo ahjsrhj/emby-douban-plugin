@@ -52,9 +52,10 @@ namespace Emby.Plugin.DoubanPlugin.Providers
         public const string TmdbProviderName = "TheMovieDb";
 
         protected readonly ILogger _logger;
+        private readonly ILoggerFactory _loggerFactory;
         protected readonly IHttpClient _httpClient;
         protected readonly DoubanApi _doubanApi;
-        protected readonly TmdbApi _tmdbApi;
+        protected TmdbApi _tmdbApi => DoubanPluginApiProvider.GetTmdb(_loggerFactory);
         protected readonly OmdbApi _omdbApi;
         protected readonly ImdbApi _imdbApi;
         protected readonly ILibraryManager _libraryManager;
@@ -75,9 +76,9 @@ namespace Emby.Plugin.DoubanPlugin.Providers
         protected BaseProvider(ILogManager logManager, IHttpClient httpClient, ILibraryManager libraryManager)
         {
             var loggerFactory = new EmbyLoggerFactory(logManager);
+            this._loggerFactory = loggerFactory;
             this._logger = loggerFactory.CreateLogger(GetType());
             this._doubanApi = DoubanPluginApiProvider.GetDouban(loggerFactory);
-            this._tmdbApi = DoubanPluginApiProvider.GetTmdb(loggerFactory);
             this._omdbApi = DoubanPluginApiProvider.GetOmdb(loggerFactory);
             this._imdbApi = DoubanPluginApiProvider.GetImdb(loggerFactory);
             this._libraryManager = libraryManager;
@@ -86,13 +87,21 @@ namespace Emby.Plugin.DoubanPlugin.Providers
 
         protected async Task<TMDbLib.Objects.Search.TvSeasonEpisode?> GetEpisodeAsync(int seriesTmdbId, int? seasonNumber, int? episodeNumber, string displayOrder, string? language, string? imageLanguages, CancellationToken cancellationToken)
         {
+            if (!seasonNumber.HasValue
+                || seasonNumber.Value < 0
+                || !episodeNumber.HasValue
+                || episodeNumber.Value <= 0)
+            {
+                return null;
+            }
+
             // 根据剧集组获取对应的剧集信息
             if (!string.IsNullOrWhiteSpace(displayOrder))
             {
                 var group = await this._tmdbApi.GetSeriesGroupAsync(seriesTmdbId, displayOrder, language, imageLanguages, cancellationToken).ConfigureAwait(false);
                 if (group != null)
                 {
-                    var season = group.Groups.Find(s => s.Order == seasonNumber);
+                    var season = group.Groups?.Find(s => s.Order == seasonNumber);
                     // Episode order starts at 0
                     var ep = season?.Episodes.Find(e => e.Order == episodeNumber - 1);
                     if (ep is not null)
@@ -144,6 +153,14 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                 {
                     var uri = new UriBuilder(url);
                     url = HttpUtility.ParseQueryString(uri.Query).Get("url");
+                    if (string.IsNullOrWhiteSpace(url))
+                    {
+                        return new HttpResponseInfo
+                        {
+                            StatusCode = System.Net.HttpStatusCode.NotFound,
+                            Content = Stream.Null,
+                        };
+                    }
                 }
 
                 this.Log("GetImageResponse url: {0}", url);
@@ -463,6 +480,11 @@ namespace Emby.Plugin.DoubanPlugin.Providers
             return await GuestByTmdbAsync(searchName, info.Year, info, cancellationToken).ConfigureAwait(false);
         }
 
+        protected static bool TryParsePositiveInt(string? value, out int result)
+        {
+            return int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out result) && result > 0;
+        }
+
 
         protected async Task<string?> GuestByTmdbAsync(string name, int? year, ItemLookupInfo info, CancellationToken cancellationToken)
         {
@@ -613,7 +635,7 @@ namespace Emby.Plugin.DoubanPlugin.Providers
             }
 
             // 中文季名
-            var regSeason = new Regex(@"第([0-9零一二三四五六七八九]+?)(季|部)", RegexOptions.Compiled);
+            var regSeason = new Regex(@"第([0-9零一二三四五六七八九十两]+?)(季|部)", RegexOptions.Compiled);
             var match = regSeason.Match(fileName);
             if (match.Success && match.Groups.Count > 1)
             {
@@ -644,7 +666,7 @@ namespace Emby.Plugin.DoubanPlugin.Providers
                 {@"[ ._](I|1st)[ ._]", 1},
                 {@"[ ._](II|2nd)[ ._]", 2},
                 {@"[ ._](III|3rd)[ ._]", 3},
-                {@"[ ._](IIII|4th)[ ._]", 3},
+                {@"[ ._](IIII|4th)[ ._]", 4},
             };
 
             foreach (var entry in seasonNameMap)
@@ -674,7 +696,7 @@ namespace Emby.Plugin.DoubanPlugin.Providers
 
         public static int? ParseChineseSeasonNumberByName(string name)
         {
-            var regSeason = new Regex(@"\s第([0-9零一二三四五六七八九]+?)(季|部)", RegexOptions.Compiled);
+            var regSeason = new Regex(@"\s第([0-9零一二三四五六七八九十两]+?)(季|部)", RegexOptions.Compiled);
             var match = regSeason.Match(name);
             if (match.Success && match.Groups.Count > 1)
             {
@@ -794,14 +816,22 @@ namespace Emby.Plugin.DoubanPlugin.Providers
         /// <returns>TMDB 剧集组顺序字符串，未知时返回空字符串。</returns>
         protected static string ToTmdbDisplayOrder(SeriesDisplayOrder displayOrder)
         {
-            switch (displayOrder)
+            switch (displayOrder.ToString())
             {
-                case SeriesDisplayOrder.Absolute:
+                case "Absolute":
                     return "absolute";
-                case SeriesDisplayOrder.Aired:
+                case "Aired":
                     return "originalAirDate";
-                case SeriesDisplayOrder.Dvd:
+                case "Dvd":
                     return "dvd";
+                case "Digital":
+                    return "digital";
+                case "StoryArc":
+                    return "storyArc";
+                case "Production":
+                    return "production";
+                case "Tv":
+                    return "tv";
                 default:
                     return string.Empty;
             }
@@ -815,19 +845,22 @@ namespace Emby.Plugin.DoubanPlugin.Providers
         [SuppressMessage("Microsoft.Maintainability", "CA1309: Use ordinal StringComparison", Justification = "AFAIK we WANT InvariantCulture comparisons here and not Ordinal")]
         public PersonType MapCrewToPersonType(Crew crew)
         {
-            if (crew.Department.Equals("production", StringComparison.InvariantCultureIgnoreCase)
-                && crew.Job.Contains("director", StringComparison.InvariantCultureIgnoreCase))
+            var department = crew.Department ?? string.Empty;
+            var job = crew.Job ?? string.Empty;
+
+            if (department.Equals("production", StringComparison.InvariantCultureIgnoreCase)
+                && job.Contains("director", StringComparison.InvariantCultureIgnoreCase))
             {
                 return PersonType.Director;
             }
 
-            if (crew.Department.Equals("production", StringComparison.InvariantCultureIgnoreCase)
-                && crew.Job.Contains("producer", StringComparison.InvariantCultureIgnoreCase))
+            if (department.Equals("production", StringComparison.InvariantCultureIgnoreCase)
+                && job.Contains("producer", StringComparison.InvariantCultureIgnoreCase))
             {
                 return PersonType.Producer;
             }
 
-            if (crew.Department.Equals("writing", StringComparison.InvariantCultureIgnoreCase))
+            if (department.Equals("writing", StringComparison.InvariantCultureIgnoreCase))
             {
                 return PersonType.Writer;
             }

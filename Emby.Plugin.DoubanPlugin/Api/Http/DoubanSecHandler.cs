@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -28,10 +29,11 @@ namespace Emby.Plugin.DoubanPlugin.Api
             var originalRequestUri = request.RequestUri;
 
             // Send initial request down the handler chain
-            var response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            HttpResponseMessage? response = null;
 
             try
             {
+                response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
                 var respHost = response.RequestMessage?.RequestUri?.Host ?? string.Empty;
                 if (!string.Equals(respHost, "sec.douban.com", StringComparison.OrdinalIgnoreCase))
                 {
@@ -51,7 +53,7 @@ namespace Emby.Plugin.DoubanPlugin.Api
                     var difficulty = 4;
                     if (!string.IsNullOrEmpty(diffStr) && int.TryParse(diffStr, out var d))
                     {
-                        difficulty = d;
+                        difficulty = Math.Clamp(d, 1, 6);
                     }
 
                     if (!string.IsNullOrEmpty(cha))
@@ -62,7 +64,13 @@ namespace Emby.Plugin.DoubanPlugin.Api
                         var formEl = doc.QuerySelector("form");
                         var action = formEl?.GetAttribute("action") ?? "/c";
                         // Resolve action to absolute URI when necessary
-                        var postUri = new Uri("https://sec.douban.com" + action);
+                        var baseUri = response.RequestMessage?.RequestUri ?? new Uri("https://sec.douban.com/");
+                        var postUri = new Uri(baseUri, action);
+                        if (!string.Equals(postUri.Host, "sec.douban.com", StringComparison.OrdinalIgnoreCase)
+                            || !string.Equals(postUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new InvalidOperationException("Douban challenge action points to an unexpected host");
+                        }
 
                         var form = new List<KeyValuePair<string, string>>() {
                             new KeyValuePair<string, string>("tok", tok),
@@ -83,6 +91,9 @@ namespace Emby.Plugin.DoubanPlugin.Api
                             using var postResp = await base.SendAsync(req, cancellationToken).ConfigureAwait(false);
                         }
 
+                        response.Dispose();
+                        response = null;
+
                         // Retry the original request once using the saved original target URI.
                         var retry = await CloneHttpRequestMessageAsync(request, cancellationToken).ConfigureAwait(false);
                         retry.RequestUri = originalRequestUri ?? request.RequestUri;
@@ -90,17 +101,24 @@ namespace Emby.Plugin.DoubanPlugin.Api
                         return await base.SendAsync(retry, cancellationToken).ConfigureAwait(false);
                     }
                 }
+
+                return response;
             }
             catch (OperationCanceledException)
             {
+                response?.Dispose();
                 throw;
             }
             catch (Exception ex)
             {
                 _logger?.LogWarning(ex, "处理 douban 验证页面失败: {0}", originalRequestUri);
-            }
+                if (response != null)
+                {
+                    return response;
+                }
 
-            return response;
+                throw;
+            }
         }
 
         private static string ComputeSha512Hex(string input)
@@ -122,9 +140,15 @@ namespace Emby.Plugin.DoubanPlugin.Api
         {
             var targetPrefix = new string('0', Math.Max(0, difficulty));
             long nonce = 0;
+            var stopwatch = Stopwatch.StartNew();
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (stopwatch.Elapsed > TimeSpan.FromSeconds(15) || nonce >= 50_000_000)
+                {
+                    throw new TimeoutException("Douban challenge solving timed out");
+                }
+
                 nonce++;
                 var hash = ComputeSha512Hex(data + nonce.ToString());
                 if (hash.StartsWith(targetPrefix, StringComparison.Ordinal))
